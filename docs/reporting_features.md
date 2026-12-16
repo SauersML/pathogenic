@@ -43,7 +43,7 @@ The CSV report contains the following columns:
 | Clinical Significance | ClinVar classification of clinical significance |
 | Is Alt Pathogenic | Boolean indicating if the alternate allele is pathogenic |
 | Significance Category | Simplified category (pathogenic, benign, vus, conflicting) |
-| Gene | Gene symbol |
+| Gene | Every gene symbol ClinVar lists for the variant, separated by `\|` |
 | ClinVar Allele ID | ClinVar identifier for the allele |
 | CLNDN | Clinical disease name associated with the variant |
 | Genotype | Genotype of the sample (e.g., 0/1, 1/1) |
@@ -66,6 +66,8 @@ The CSV report contains the following columns:
 | Record Status | Status of the record |
 | Description | Detailed description of the variant |
 | Date Last Evaluated | Date of last evaluation in ClinVar |
+| Zygosity | Homozygous, Heterozygous, Hemizygous, Homoplasmic, Heteroplasmic or Unknown |
+| Failed Filters | The input file's own quality filters that the call failed |
 
 Variants in the CSV file are sorted by chromosome and position for ease of analysis.
 
@@ -76,6 +78,7 @@ The statistics file provides a comprehensive summary of the analysis in a readab
 ### Analysis Settings Section
 - Input file path
 - Genome build used (e.g., GRCH38)
+- Date of the ClinVar release
 - Which variant types were included (VUS, benign)
 - Command used to run the analysis
 - Date and time of analysis
@@ -113,6 +116,7 @@ The markdown report presents a comprehensive, human-readable summary of the anal
 - Report title and generation timestamp
 - Analysis settings: input file, genome build, variant types analyzed
 - Command used to generate the report
+- Warnings about the input and the reference data
 
 ### Table of Contents
 - Dynamic navigation links to all sections present in the report
@@ -135,7 +139,7 @@ The markdown report presents a comprehensive, human-readable summary of the anal
   - Likely Benign Variants (if `--include-benign` is specified)
 
 ### Variant Organization
-- Variants are grouped by gene and sorted by chromosome and position
+- Variants are sorted by chromosome and position
 - Each variant section includes:
   - Summary table with key information
   - Detailed information for each variant
@@ -155,11 +159,11 @@ The markdown report is designed to be both readable as plain text and rendered p
 Date/Time: 2025-03-25T23:40:18.591768597+00:00
 
 === Analysis Settings ===
-Input File: /workspaces/pathogenic/data/TrevorCampbell-SQ63A788-30x-WGS-Sequencing_com-02-22-25.snp-indel.genome.vcf.gz
+Input File: /workspaces/pathogenic/data/sample.vcf.gz
 Genome Build: GRCH38
 Include VUS: true
 Include Benign: true
-Command Used: pathogenic -b GRCh38 -i data/TrevorCampbell-SQ63A788-30x-WGS-Sequencing_com-02-22-25.snp-indel.genome.vcf.gz -v -n
+Command Used: pathogenic -b GRCh38 -i data/sample.vcf.gz -v -n
 
 === Analysis Results ===
 Total Variants Processed: 13027212
