@@ -20,7 +20,5 @@ noodles = { version = "0.95.0", features = ["csi", "core"] }
 chrono = "0.4"
 # Progress bars
 indicatif = "0.17"
-# CPU count for parallel processing
-num_cpus = "1.16"
 # XZ compression support
 xz2 = "0.1"
