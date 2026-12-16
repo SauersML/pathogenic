@@ -10,6 +10,8 @@ With [Rust](https://rustup.rs) installed, this puts the program `pathogenic` int
 cargo install --locked --git https://github.com/SauersML/pathogenic
 ```
 
+On Linux the build needs the OpenSSL headers: `sudo apt-get install pkg-config libssl-dev` on Debian and Ubuntu.
+
 ## Usage
 
 ```bash

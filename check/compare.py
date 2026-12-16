@@ -24,10 +24,9 @@ import urllib.request
 
 BUILD, PROGRAM, WORK = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
 CHROMOSOMES = [*map(str, range(1, 23)), "X", "Y", "MT"]
-ENSEMBL = "https://ftp.ensembl.org/pub/"
-FASTA = {
-    "GRCh37": ENSEMBL + "grch37/release-110/fasta/homo_sapiens/dna/Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz",
-    "GRCh38": ENSEMBL + "release-110/fasta/homo_sapiens/dna/Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz",
+FASTA = "https://storage.googleapis.com/hail-common/references/" + {
+    "GRCh37": "human_g1k_v37.fasta.gz",
+    "GRCh38": "Homo_sapiens_assembly38.fasta.gz",
 }[BUILD]
 GIAB = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/"
 GENOMES = {
@@ -64,18 +63,49 @@ def download(url, path):
     sys.exit(f"cannot download {url}")
 
 
+def reference_lines():
+    with urllib.request.urlopen(FASTA, timeout=120) as packed, gzip.open(packed, "rt") as text:
+        yield from text
+
+
+def write_reference():
+    """The chromosomes of the reference, under ClinVar's names for them."""
+    missing, keep = set(CHROMOSOMES), False
+    with open(REFERENCE, "w") as file:
+        for line in reference_lines():
+            if line[0] == ">":
+                if not missing:
+                    break
+                name = line[1:].split()[0].removeprefix("chr")
+                name = "MT" if name == "M" else name
+                keep = name in missing
+                missing.discard(name)
+                line = f">{name}\n"
+            if keep:
+                file.write(line)
+    if missing:
+        sys.exit(f"the reference has no {missing}")
+    subprocess.run(["samtools", "faidx", REFERENCE], check=True)
+
+
 def pipeline(*commands):
     """The lines that a chain of programs prints. Any failure stops the run."""
     log = open(f"{WORK}/pipeline.log", "w+")
     processes, source = [], None
     for command in commands:
         process = subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, stderr=log, text=True)
+        if source:
+            source.close()  # or a program would wait for ever when the next one in the chain has died
         processes.append(process)
         source = process.stdout
     yield from source
-    if any([process.wait() for process in processes]):
-        log.seek(0)
-        sys.exit(f"{commands} failed: {log.read()[-3000:]}")
+    codes = [process.wait() for process in processes]
+    log.seek(0)
+    messages = log.read()
+    if any(codes):
+        sys.exit(f"{commands} ended with {codes}: {messages[-3000:]}")
+    if mismatches := messages.count("REF_MISMATCH"):
+        say(f"  {mismatches} records whose REF is not the reference's")
 
 
 def category(clnsig):
@@ -102,24 +132,38 @@ def reported_as(clnsig, wanted):
 
 def read_clinvar():
     """ClinVar after bcftools norm: (chromosome, position, REF, ALT) -> [(allele ID, CLNSIG)]"""
-    records, moved, as_reference = collections.defaultdict(list), 0, {}
-    lines = pipeline(
-        ["bcftools", "view", "-t", ",".join(CHROMOSOMES), CLINVAR],
-        ["bcftools", "norm", "-f", REFERENCE, "-c", "w", "--old-rec-tag", "OLD"],
-        ["bcftools", "query", "-u", "-f", "%CHROM\t%POS\t%REF\t%ALT\t%INFO/ALLELEID\t%INFO/CLNSIG\t%INFO/OLD\n"],
-    )
-    total = 0
-    for line in lines:
-        chromosome, position, ref, alt, allele, clnsig, old = line.rstrip("\n").split("\t")
-        total += 1
-        if alt == ".":
-            as_reference[allele] = (chromosome, int(position), ref, clnsig)
-            continue
+    records, as_reference = collections.defaultdict(list), {}
+    given, unusual, moved = [], 0, 0
+    path, bases = f"{WORK}/clinvar_bases.vcf", re.compile("[ACGT]+").fullmatch
+    with gzip.open(CLINVAR, "rt") as lines, open(path, "w") as file:
+        file.write("##fileformat=VCFv4.2\n" + contigs() + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+        for line in lines:
+            if line[0] == "#":
+                continue
+            chromosome, position, _, ref, alt, _, _, info = line.rstrip("\n").split("\t")
+            if chromosome not in CHROMOSOMES:
+                continue
+            info = dict(entry.partition("=")[::2] for entry in info.split(";"))
+            allele, clnsig = info["ALLELEID"], sys.intern(info.get("CLNSIG", "."))
+            if alt == ".":
+                as_reference[allele] = chromosome, int(position), ref, clnsig
+            elif bases(ref) and bases(alt):
+                file.write(f"{chromosome}\t{position}\t{len(given)}\t{ref}\t{alt}\t.\t.\t.\n")
+                given.append((allele, clnsig))
+            else:
+                unusual += 1
+    for line in pipeline(
+        ["bcftools", "norm", "-f", REFERENCE, "-c", "w", "--old-rec-tag", "OLD", path],
+        ["bcftools", "query", "-u", "-f", "%CHROM\t%POS\t%REF\t%ALT\t%ID\t%INFO/OLD\n"],
+    ):
+        chromosome, position, ref, alt, number, old = line.rstrip("\n").split("\t")
         moved += old != "."
-        records[sys.intern(chromosome), int(position), ref, alt].append((allele, sys.intern(clnsig)))
+        records[sys.intern(chromosome), int(position), ref, alt].append(given[int(number)])
+    if sum(map(len, records.values())) != len(given):
+        sys.exit("bcftools norm lost ClinVar records")
     doubled = sum(len(entries) > 1 for entries in records.values())
-    say(f"ClinVar: {total} records, {moved} changed by left-aligning, {doubled} variants with more than one record,",
-        f"{len(as_reference)} without an ALT")
+    say(f"ClinVar: {len(given)} records, {moved} changed by left-aligning, {doubled} variants with more than one record;",
+        f"left out: {len(as_reference)} without an ALT, {unusual} with other letters than ACGT")
     return records, as_reference
 
 
@@ -351,12 +395,7 @@ def joined_clinvar_records(clinvar):
 def main():
     os.makedirs(WORK, exist_ok=True)
     say(subprocess.run(["bcftools", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0])
-    download(FASTA, REFERENCE + ".gz")
-    with gzip.open(REFERENCE + ".gz") as packed, open(REFERENCE, "wb") as file:
-        shutil.copyfileobj(packed, file, 1 << 22)
-    os.remove(REFERENCE + ".gz")
-    subprocess.run(["samtools", "faidx", REFERENCE], check=True)
-
+    write_reference()
     genome_paths = {}
     for name, url in GENOMES.items():
         genome_paths[name] = f"{WORK}/{name}.vcf.gz"
