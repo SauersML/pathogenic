@@ -213,19 +213,15 @@ fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
         values(&rows, &["Position", "Reference Allele", "Alternate Allele", "Genotype", "Zygosity"]),
         [["1000", "A", "G", "0|1", "Heterozygous"], ["3500", "CA", "TG", "0/1", "Heterozygous"]]
     );
-    let markdown = report(&dir, "_report.md");
-    assert!(!markdown.contains("changes of several letters"));
-    assert!(markdown.contains("The sample has 2 of ClinVar's changes as part of a longer change."), "{markdown}");
-    assert!(markdown.contains(") in CA -> TG, 1:3500 CA -> TG (Pathogenic) in CAG -> TGC."), "{markdown}");
+    assert!(!report(&dir, "_report.md").contains("changes of several letters"));
 
     // Two alleles of one record have the letter, or it has a record of its own too.
-    for (name, records, expected, is_part) in [
-        ("both_alleles", "chr1\t999\t.\tCA\tTG,CG\t.\tPASS\t.\tGT\t1/2\t./.\n", ["1/2", "Homozygous"], false),
+    for (name, records, expected) in [
+        ("both_alleles", "chr1\t999\t.\tCA\tTG,CG\t.\tPASS\t.\tGT\t1/2\t./.\n", ["1/2", "Homozygous"]),
         (
             "own_record",
             "chr1\t999\t.\tCA\tTG\t.\tPASS\t.\tGT\t0/1\t./.\nchr1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\t./.\n",
             ["1/1", "Homozygous"],
-            true,
         ),
     ] {
         let kept: String = sample().split_inclusive('\n').filter(|line| !line.starts_with("chr1\t1000\t")).collect();
@@ -234,8 +230,53 @@ fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
         let mut rows = csv_rows(&dir);
         rows.retain(|row| row["Position"] == "1000");
         assert_eq!(values(&rows, &["Genotype", "Zygosity"]), [expected], "{name}");
-        assert_eq!(report(&dir, "_report.md").contains("as part of a longer change"), is_part, "{name}");
     }
+}
+
+/// Records of the first sample, given as `POS REF ALT GT`
+fn records(calls: &[&str]) -> String {
+    let record = |call: &&str| {
+        let fields: Vec<&str> = call.split(' ').collect();
+        format!("chr1\t{}\t.\t{}\t{}\t.\tPASS\t.\tGT\t{}\t./.\n", fields[0], fields[1], fields[2], fields[3])
+    };
+    calls.iter().map(record).collect()
+}
+
+/// ClinVar has `G -> A` at 3701. In the codon TGG it makes the stop codon TGA, but with `GG -> CA`
+/// the codon is TCA, which is no stop.
+#[test]
+fn a_variant_inside_a_longer_change_is_named_in_a_warning() {
+    for (name, calls, position, expected) in [
+        ("letter", &["3700 GG CA 0/1"][..], "3701", Some("1:3701 G -> A (Pathogenic) in GG -> CA.")),
+        ("letters", &["3500 CAG TGC 0/1"], "3500", Some("1:3500 CA -> TG (Pathogenic) in CAG -> TGC.")),
+        ("also_alone", &["3700 GG CA 0/1", "3701 G A 1/1"], "3701", Some("1:3701 G -> A (Pathogenic) in GG -> CA.")),
+        // One copy has the letter alone.
+        ("one_alone", &["3700 GG CA,GA 1/2"], "3701", None),
+        ("alone", &["3701 G A 0/1"], "3701", None),
+    ] {
+        let (dir, output) = run(&format!("inside_{name}"), &(sample() + &records(calls)), &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(csv_rows(&dir).iter().filter(|row| row["Position"] == position).count(), 1, "{name}");
+        let markdown = report(&dir, "_report.md");
+        let warning = "The sample has 1 of ClinVar's changes as part of a longer change.";
+        assert_eq!(markdown.contains(warning), expected.is_some(), "{name}: {markdown}");
+        assert!(expected.is_none_or(|text| markdown.contains(text)), "{name}: {markdown}");
+    }
+}
+
+/// ClinVar has `CAG -> TGC` at 3600. One copy of the sample has TGG and the other TGC, and the input
+/// has a record for each letter of each copy.
+#[test]
+fn letters_with_two_records_each_are_put_together_on_their_copy() {
+    let calls = ["3600 C T 1|0", "3600 C T 0|1", "3601 A G 1|0", "3601 A G 0|1", "3602 G C 0|1"];
+    let (dir, output) = run("two_records_each", &(sample() + &records(&calls)), &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut rows = csv_rows(&dir);
+    rows.retain(|row| row["Position"] == "3600");
+    assert_eq!(
+        values(&rows, &["Reference Allele", "Alternate Allele", "Genotype", "Zygosity"]),
+        [["CAG", "TGC", "0|1", "Heterozygous"]]
+    );
 }
 
 #[test]

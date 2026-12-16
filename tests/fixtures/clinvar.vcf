@@ -7,6 +7,8 @@
 1	2000	3	CTT	C	.	.	ALLELEID=13;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Benign;GENEINFO=GENE2A:2
 1	3000	4	G	A	.	.	ALLELEID=14;CLNREVSTAT=criteria_provided,_conflicting_classifications;CLNSIG=Conflicting_classifications_of_pathogenicity;GENEINFO=GENE3:4
 1	3500	22	CA	TG	.	.	ALLELEID=32;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE11:12
+1	3600	23	CAG	TGC	.	.	ALLELEID=33;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE12:13
+1	3701	24	G	A	.	.	ALLELEID=34;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE13:14
 1	4000	5	T	C	.	.	ALLELEID=15;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE4:5
 1	5000	6	A	T	.	.	ALLELEID=16;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE5:6
 1	5500	7	C	T	.	.	ALLELEID=17;CLNREVSTAT=no_assertion_criteria_provided;CLNSIG=Likely_pathogenic;GENEINFO=GENE6:7
