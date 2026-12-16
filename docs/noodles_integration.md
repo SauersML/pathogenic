@@ -1,5 +1,7 @@
 # Noodles Integration in Pathogenic Variant Finder
 
+> The code excerpts explain the design. The current code is in `src/main.rs` and can differ from them.
+
 This document provides a detailed explanation of how the [Noodles](https://github.com/zaeleus/noodles) Rust libraries are integrated into the Pathogenic Variant Finder tool for efficient bioinformatics file handling.
 
 ## Overview of Noodles

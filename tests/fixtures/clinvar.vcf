@@ -1,0 +1,14 @@
+##fileformat=VCFv4.1
+##fileDate=2020-01-01
+##source=Synthetic records in the format of the ClinVar VCF
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+1	1000	1	A	G	.	.	AF_EXAC=0.00007;ALLELEID=11;CLNDN=Condition_one|Condition_two;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic|risk_factor;GENEINFO=GENE1:1
+1	2000	2	C	CT	.	.	ALLELEID=12;CLNDN=Condition_two;CLNREVSTAT=criteria_provided,_multiple_submitters,_no_conflicts;CLNSIG=Likely_pathogenic;GENEINFO=GENE2A:2|GENE2B:3
+1	2000	3	CTT	C	.	.	ALLELEID=13;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Benign;GENEINFO=GENE2A:2
+1	3000	4	G	A	.	.	ALLELEID=14;CLNREVSTAT=criteria_provided,_conflicting_classifications;CLNSIG=Conflicting_classifications_of_pathogenicity;GENEINFO=GENE3:4
+1	4000	5	T	C	.	.	ALLELEID=15;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE4:5
+1	5000	6	A	T	.	.	ALLELEID=16;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE5:6
+1	5500	7	C	T	.	.	ALLELEID=17;CLNREVSTAT=no_assertion_criteria_provided;CLNSIG=Likely_pathogenic;GENEINFO=GENE6:7
+2	8000	8	A	C	.	.	ALLELEID=18;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE7:8
+X	6000	9	G	T	.	.	ALLELEID=19;CLNREVSTAT=reviewed_by_expert_panel;CLNSIG=Pathogenic;GENEINFO=GENE8:9
+MT	7000	10	A	G	.	.	ALLELEID=20;CLNREVSTAT=practice_guideline;CLNSIG=Pathogenic;GENEINFO=GENE9:10

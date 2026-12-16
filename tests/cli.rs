@@ -1,0 +1,186 @@
+//! Runs the program on synthetic data. `clinvar_data/` is filled beforehand, so
+//! nothing is downloaded.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// The empty block that ends every BGZF file
+const BGZF_END: &[u8] = b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0";
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+/// Runs `pathogenic --build GRCh38` on `input` in a fresh directory
+fn run(test: &str, input: &str, flags: &[&str]) -> (PathBuf, Output) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&dir);
+    let data = dir.join("clinvar_data");
+    fs::create_dir_all(&data).unwrap();
+
+    let clinvar = File::create(data.join("clinvar_GRCH38.vcf.gz")).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(clinvar, flate2::Compression::default());
+    gz.write_all(&fs::read(fixture("clinvar.vcf")).unwrap()).unwrap();
+    gz.finish().unwrap().write_all(BGZF_END).unwrap();
+
+    let summary = File::create(data.join("clinvar_summary_pathogenic.tsv.xz")).unwrap();
+    let mut xz = xz2::write::XzEncoder::new(summary, 1);
+    xz.write_all(&fs::read(fixture("summary.tsv")).unwrap()).unwrap();
+    xz.finish().unwrap();
+
+    fs::copy(fixture("1000genomes.vcf.gz"), data.join("1000GENOMES-phase_3_GRCH38.vcf.gz")).unwrap();
+    fs::copy(fixture("1000genomes.vcf.gz.csi"), data.join("1000GENOMES-phase_3_GRCH38_vcf.gz.csi")).unwrap();
+    fs::write(dir.join("sample.vcf"), input).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pathogenic_variant_finder"))
+        .current_dir(&dir)
+        .env("HTTPS_PROXY", "http://127.0.0.1:9") // a download would fail, not reach a server
+        .args(["--build", "GRCh38", "--input", "sample.vcf"])
+        .args(flags)
+        .output()
+        .unwrap();
+    (dir, output)
+}
+
+/// The text of the one report whose name ends with `suffix`
+fn report(dir: &Path, suffix: &str) -> String {
+    let paths: Vec<PathBuf> = fs::read_dir(dir.join("reports"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_str().unwrap().ends_with(suffix))
+        .collect();
+    assert_eq!(paths.len(), 1, "{suffix}: {paths:?}");
+    fs::read_to_string(&paths[0]).unwrap()
+}
+
+/// The CSV report's rows, each as column name -> value
+fn csv_rows(dir: &Path) -> Vec<HashMap<String, String>> {
+    let text = report(dir, ".csv");
+    let rows = csv::Reader::from_reader(text.as_bytes()).deserialize().map(|row| row.unwrap()).collect();
+    rows
+}
+
+/// The values of `columns` in every row
+fn values<'a>(rows: &'a [HashMap<String, String>], columns: &[&str]) -> Vec<Vec<&'a str>> {
+    rows.iter().map(|row| columns.iter().map(|column| row[*column].as_str()).collect()).collect()
+}
+
+/// Asserts that the run failed with `message` and left no report to be read as a negative result
+fn assert_refused((dir, output): (PathBuf, Output), message: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the run succeeded");
+    assert!(stderr.contains(message), "{stderr}");
+    let reports = fs::read_dir(dir.join("reports")).map_or(0, |entries| entries.count());
+    assert_eq!(reports, 0, "a refused input left a report");
+}
+
+fn sample() -> String {
+    fs::read_to_string(fixture("sample.vcf")).unwrap()
+}
+
+#[test]
+fn reports_the_carried_pathogenic_variants() {
+    let (dir, output) = run("pathogenic_only", &sample(), &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    // Not reported: 1:3000 is conflicting, 1:4000 is called 0/0 and 1:5000 has no call.
+    let rows = csv_rows(&dir);
+    assert_eq!(
+        values(&rows, &["Chromosome", "Position", "Reference Allele", "Alternate Allele", "Gene", "Genotype", "Zygosity", "Review Stars", "Failed Filters"]),
+        [
+            ["1", "1000", "A", "G", "GENE1", "0|1", "Heterozygous", "1", ""],
+            // Written CTT -> CTTT in the input, next to another ALT allele
+            ["1", "2000", "C", "CT", "GENE2A|GENE2B", "1/2", "Heterozygous", "2", ""],
+            ["1", "5500", "C", "T", "GENE6", "1/.", "Unknown", "0", ""],
+            ["2", "8000", "A", "C", "GENE7", "0/1", "Heterozygous", "1", "LowQual"],
+            ["X", "6000", "G", "T", "GENE8", "1/1", "Homozygous", "3", ""],
+            ["MT", "7000", "A", "G", "GENE9", "0/1", "Heteroplasmic", "4", ""],
+        ]
+    );
+    // A population without data is empty, and one with a frequency of zero is 0.
+    assert_eq!(
+        values(&rows, &["AF_AFR", "AF_AMR", "AF_EAS", "AF_EUR", "AF_SAS", "AF_EXAC"]),
+        [
+            ["0.3", "0", "0.0008", "0.05", "0.25", "0.00007"],
+            ["0.125", "0", "0", "0", "0", ""],
+            ["", "", "", "", "", ""],
+            ["", "", "", "", "", ""],
+            ["", "", "", "", "", ""],
+            ["", "", "", "", "", ""],
+        ]
+    );
+    // One variant's annotation rows, one per condition, are merged.
+    assert_eq!(rows[0]["Mode of Inheritance"], "Autosomal recessive inheritance; Autosomal dominant inheritance");
+    assert_eq!(rows[0]["Comments"], "A \"quoted\" comment");
+    assert_eq!(rows[1]["Mode of Inheritance"], "");
+
+    let markdown = report(&dir, "_report.md");
+    for expected in [
+        "- **ClinVar Release:** `2020-01-01`",
+        "- The input file has 2 samples. Only the first, FIRST, is reported.",
+        "- 1 of 9 input records have no genotype call and are not evaluated.",
+        "- 1 records have a partial genotype call",
+        "- 1 of the reported variants failed the input file's own quality filters",
+        "- The local ClinVar release is ",
+        "| Pathogenic | 4 |",
+        "| Likely Pathogenic | 2 |",
+        "| Conflicting | Not Analyzed |",
+        "| [GENE1](#variant-pathogenic-variants-1) | Chr 1:1000 | A -> G | Condition one, Condition two | 0\\|1, Heterozygous | Pathogenic, risk factor | 30.00% | 0.00% | 0.08% | 5.00% | 25.00% |",
+        "| [GENE2A, GENE2B](#variant-likely-pathogenic-variants-1) |",
+        "0/1, Heterozygous (failed quality filters) |",
+        "This call failed the input file's own quality filters (`LowQual`)",
+        "> **Review Status:** criteria provided, multiple submitters, no conflicts (2 of 4 stars)",
+        "> **Mode of Inheritance:** Autosomal recessive inheritance; Autosomal dominant inheritance",
+        "> **Preferred Values:** NM_000001.1(GENE1):c.1A>G (p.Met1Val)",
+        "> **Research Citations:** 101, 102, 103",
+        "A variant that is not listed here has not been ruled out.",
+    ] {
+        assert!(markdown.contains(expected), "missing {expected:?} in\n{markdown}");
+    }
+
+    let statistics = report(&dir, "_stats.txt");
+    for expected in ["pathogenic: 6", "Unique Genes: 7", "AFR_> 10%: 2", "AFR: 2 variants (33.3%)"] {
+        assert!(statistics.contains(expected), "missing {expected:?} in\n{statistics}");
+    }
+}
+
+#[test]
+fn flags_add_the_other_classes() {
+    let (dir, output) = run("all_classes", &sample(), &["--vus", "--benign", "--markdown-report=false"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let rows = csv_rows(&dir);
+    let added: Vec<_> = values(&rows, &["Position", "Alternate Allele", "Significance Category", "Is Alt Pathogenic"])
+        .into_iter()
+        .filter(|row| row[2] != "pathogenic")
+        .collect();
+    assert_eq!(added, [["2000", "C", "benign", "false"], ["3000", "A", "conflicting", "false"]]);
+    assert_eq!(fs::read_dir(dir.join("reports")).unwrap().count(), 2, "--markdown-report=false wrote a report");
+}
+
+#[test]
+fn an_input_from_another_build_is_refused() {
+    let hg19 = sample().replace("length=248956422", "length=249250621");
+    assert_refused(run("build_in_header", &hg19, &[]), "Wrong genome build");
+
+    // Without contig lines the reference bases show it.
+    let mut shifted = String::from("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tFIRST\n");
+    for (pos, r, a) in [(1000, "C", "G"), (2000, "T", "A"), (4000, "G", "C"), (5000, "C", "T"), (5500, "A", "T"), (3000, "G", "A")] {
+        shifted += &format!("1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t.\tGT\t0/1\n");
+    }
+    assert_refused(run("build_in_bases", &shifted, &["--vus"]), "At 5 of 6 positions shared with ClinVar");
+}
+
+#[test]
+fn an_input_that_cannot_be_evaluated_is_refused() {
+    let sites_only = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n1\t1000\t.\tA\tG\t.\tPASS\t.\n";
+    assert_refused(run("no_genotypes", sites_only, &[]), "None of the 1 records in sample.vcf has a genotype call");
+
+    let raw_array_data = "# rsid\tchromosome\tposition\tgenotype\nrs1\t1\t1000\tAG\n";
+    assert_refused(run("not_a_vcf", raw_array_data, &[]), "Is it a VCF file?");
+
+    let accessions = sample().replace("chr", "NC_");
+    assert_refused(run("other_names", &accessions, &[]), "No record with a genotype call is on a chromosome named");
+}
