@@ -678,25 +678,27 @@ fn parse_contig(attributes: &str) -> Option<(String, u32)> {
     Some((normalize_chromosome(value("ID=")?), value("length=")?.parse().ok()?))
 }
 
-/// Fails if the chromosome lengths in the input's header are not those of `build`
+/// Fails if the chromosome lengths in the input's header show another build than `build`
+///
+/// A shorter length shows nothing: PLINK writes the last position of its data
+/// (plus one) where the length belongs.
 fn check_contigs(contigs: &[(String, u32)], build: &str) -> Result<(), String> {
     for (name, length) in contigs {
         let Some(&(_, grch37, grch38)) = CHROMOSOME_LENGTHS.iter().find(|entry| entry.0 == name.as_str()) else {
             continue;
         };
-        let expected = if build == "GRCH37" { grch37 } else { grch38 };
-        if *length != expected {
-            let found = if *length == grch37 {
-                "the length in GRCh37"
-            } else if *length == grch38 {
-                "the length in GRCh38"
-            } else {
-                "not its length in GRCh37 or GRCh38"
-            };
-            return Err(format!(
-                "Wrong genome build: --build is {build}, but the input's header gives chromosome {name} {length} bases, which is {found}. Positions from another build match the wrong ClinVar records."
-            ));
-        }
+        let (expected, other, other_build) =
+            if build == "GRCH37" { (grch37, grch38, "GRCh38") } else { (grch38, grch37, "GRCh37") };
+        let found = if *length == other {
+            format!("its length in {other_build}")
+        } else if *length > expected + 1 {
+            format!("more than the {expected} it has in that build")
+        } else {
+            continue;
+        };
+        return Err(format!(
+            "Wrong genome build: --build is {build}, but the input's header gives chromosome {name} {length} bases, which is {found}. Positions from another build match the wrong ClinVar records."
+        ));
     }
     Ok(())
 }
@@ -2046,9 +2048,11 @@ mod tests {
         let hg38 = vec![parse_contig("ID=chrUn_1,length=5>").unwrap(), parse_contig("ID=1,assembly=b38,length=248956422>").unwrap()];
         assert!(check_contigs(&hg19, "GRCH37").is_ok());
         assert!(check_contigs(&hg38, "GRCH38").is_ok());
-        assert!(check_contigs(&hg19, "GRCH38").unwrap_err().contains("the length in GRCh37"));
-        assert!(check_contigs(&hg38, "GRCH37").unwrap_err().contains("the length in GRCh38"));
-        assert!(check_contigs(&[("1".to_string(), 248387328)], "GRCH38").unwrap_err().contains("not its length"));
+        assert!(check_contigs(&hg19, "GRCH38").unwrap_err().contains("its length in GRCh37"));
+        assert!(check_contigs(&hg38, "GRCH37").unwrap_err().contains("its length in GRCh38"));
+        // CHM13's chromosome 9, and a length that PLINK derived from the last variant
+        assert!(check_contigs(&[("9".to_string(), 150617247)], "GRCH38").unwrap_err().contains("more than the 138394717"));
+        assert!(check_contigs(&[("1".to_string(), 248900001)], "GRCH38").is_ok());
         assert!(parse_contig("ID=chr1>").is_none());
     }
 
