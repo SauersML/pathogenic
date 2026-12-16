@@ -16,12 +16,18 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Runs `pathogenic --build GRCh38` on `input` in a fresh directory
 fn run(test: &str, input: &str, flags: &[&str]) -> (PathBuf, Output) {
+    run_build("GRCh38", test, input, flags)
+}
+
+/// Runs the program with the same reference data under the names it has for `build`
+fn run_build(build: &str, test: &str, input: &str, flags: &[&str]) -> (PathBuf, Output) {
+    let cached = build.to_uppercase();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = fs::remove_dir_all(&dir);
     let data = dir.join("clinvar_data");
     fs::create_dir_all(&data).unwrap();
 
-    let clinvar = File::create(data.join("clinvar_GRCH38.vcf.gz")).unwrap();
+    let clinvar = File::create(data.join(format!("clinvar_{cached}.vcf.gz"))).unwrap();
     let mut gz = flate2::write::GzEncoder::new(clinvar, flate2::Compression::default());
     gz.write_all(&fs::read(fixture("clinvar.vcf")).unwrap()).unwrap();
     gz.finish().unwrap().write_all(BGZF_END).unwrap();
@@ -31,14 +37,14 @@ fn run(test: &str, input: &str, flags: &[&str]) -> (PathBuf, Output) {
     xz.write_all(&fs::read(fixture("summary.tsv")).unwrap()).unwrap();
     xz.finish().unwrap();
 
-    fs::copy(fixture("1000genomes.vcf.gz"), data.join("1000GENOMES-phase_3_GRCH38.vcf.gz")).unwrap();
-    fs::copy(fixture("1000genomes.vcf.gz.csi"), data.join("1000GENOMES-phase_3_GRCH38_vcf.gz.csi")).unwrap();
+    fs::copy(fixture("1000genomes.vcf.gz"), data.join(format!("1000GENOMES-phase_3_{cached}.vcf.gz"))).unwrap();
+    fs::copy(fixture("1000genomes.vcf.gz.csi"), data.join(format!("1000GENOMES-phase_3_{cached}_vcf.gz.csi"))).unwrap();
     fs::write(dir.join("sample.vcf"), input).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_pathogenic_variant_finder"))
         .current_dir(&dir)
         .env("HTTPS_PROXY", "http://127.0.0.1:9") // a download would fail, not reach a server
-        .args(["--build", "GRCh38", "--input", "sample.vcf"])
+        .args(["--build", build, "--input", "sample.vcf"])
         .args(flags)
         .output()
         .unwrap();
@@ -172,6 +178,17 @@ fn an_input_from_another_build_is_refused() {
         shifted += &format!("1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t.\tGT\t0/1\n");
     }
     assert_refused(run("build_in_bases", &shifted, &["--vus"]), "At 5 of 6 positions shared with ClinVar");
+}
+
+/// Ensembl's GRCh37 folder has a file with GRCh38 positions, which earlier versions downloaded
+#[test]
+fn cached_frequencies_of_another_build_are_not_used() {
+    let hg19 = sample().replace("length=248956422", "length=249250621");
+    let (dir, output) = run_build("GRCh37", "frequencies_build", &hg19, &[]);
+    assert!(!output.status.success(), "it did not try to download the right file");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1000GENOMES-phase_3_GRCH37.vcf.gz does not have GRCH37 positions"), "{stdout}");
+    assert!(!dir.join("clinvar_data/1000GENOMES-phase_3_GRCH37.vcf.gz").exists());
 }
 
 #[test]
