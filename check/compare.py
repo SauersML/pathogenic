@@ -17,6 +17,7 @@ import collections
 import csv
 import glob
 import gzip
+import itertools
 import os
 import re
 import shutil
@@ -213,24 +214,40 @@ def on_one_copy(calls):
 
 
 def letters_of(carried, phase_sets):
-    """The single letters of the input's changes: letter -> (GT, PS, the record before bcftools norm)"""
-    letters, together = {}, 0
-    for variant, (genotype, old) in carried.items():
+    """The single letters of the input's changes: letter -> its calls, each as (GT, PS, the record
+    before bcftools norm), first that of a record of its own"""
+    letters, together = collections.defaultdict(dict), 0
+    for variant in sorted(carried, key=lambda variant: len(variant[2]) > 1):
+        genotype, old = carried[variant]
         if len(variant[2]) != len(variant[3]):
             continue
-        record = tuple(old.split("|")[:4]) if old != "." else variant
+        record = record_before(old) if old != "." else variant
         parts = single_letters(variant)
         together += len(parts) > 1
         for letter in parts:
             shown = genotype
-            if letter in letters and letters[letter][2] == record:
+            if record in letters[letter]:
                 # Two ALTs of one record have this letter, so the copies of both count.
-                before = re.split(r"[/|]", letters[letter][0])
+                before = re.split(r"[/|]", letters[letter][record][0])
                 here = re.split(r"[/|]", genotype)
                 shown = ("|" if "|" in genotype else "/").join("1" if "1" in pair else min(pair) for pair in zip(before, here))
-            letters[letter] = shown, phase_sets[variant], record
+            letters[letter][record] = shown, phase_sets[variant], record
     say(f"  changes of several letters in one record of the input: {together}")
-    return letters
+    return {letter: list(calls.values()) for letter, calls in letters.items()}
+
+
+def record_before(old):
+    """The input record in bcftools' CHROM|POS|REF|ALTS|INDEX. A made-up sample has a record with more
+    than two ALTs several times, with two of them in each genotype (1/2, 3/4)."""
+    *record, index = old.split("|") if old.count("|") > 3 else (*old.split("|"), 1)
+    return *record, (int(index) - 1) // 2
+
+
+def best_answer(calls_of_letters):
+    """on_one_copy for the choice of calls that says most: homozygous, carried, undecided, not carried."""
+    choices = itertools.islice(itertools.product(*calls_of_letters), 4096)
+    rank = lambda answer: 1 if answer is None else 0 if answer == "" else 3 if set(re.split(r"[/|]", answer)) == {"1"} else 2
+    return max((on_one_copy(choice) for choice in choices), key=rank)
 
 
 def neighbours(carried, phase_sets, clinvar, wanted):
@@ -240,7 +257,7 @@ def neighbours(carried, phase_sets, clinvar, wanted):
         return {name for _, clnsig in clinvar.get(variant, ()) if (name := reported_as(clnsig, wanted))}
 
     letters = letters_of(carried, phase_sets)
-    joined = {variant: on_one_copy([letters[letter] for letter in single_letters(variant)])
+    joined = {variant: best_answer([letters[letter] for letter in single_letters(variant)])
               for variant in clinvar if len(variant[2]) == len(variant[3]) > 1 and variant not in carried
               and classes(variant) and all(letter in letters for letter in single_letters(variant))}
     split = [letter for letter in letters if letter not in carried and classes(letter)]
@@ -253,8 +270,8 @@ def neighbours(carried, phase_sets, clinvar, wanted):
         counts = collections.Counter(name for variant in found for name in classes(variant))
         say(f"  neighbouring letters, {title}: {len(found)}", dict(counts))
         for variant in sorted(found, key=lambda variant: "pathogenic" not in classes(variant))[:4]:
-            say("    ", *variant, classes(variant), "GT:PS", *[":".join(letters[letter][:2]) for letter in single_letters(variant)])
-    return {**joined, **{letter: letters[letter][0] for letter in split}}
+            say("    ", *variant, classes(variant), "GT:PS", *[":".join(letters[letter][0][:2]) for letter in single_letters(variant)])
+    return joined, {letter: calls[0][0] for letter, calls in letters.items()}
 
 
 def run_program(path, flags):
@@ -335,17 +352,17 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
     say(f"=== {BUILD} {name}")
     carried, phase_sets = read_sample(path)
     rows, named = run_program(path, flags)
+    joined, letters = neighbours(carried, phase_sets, clinvar, wanted)
     expected, doubled = {}, 0
     for variant in carried.keys() & clinvar.keys():
         entries = [(allele, reported_as(clnsig, wanted)) for allele, clnsig in clinvar[variant]]
         entries = [entry for entry in entries if entry[1]]
         doubled += len(entries) > 1
         for allele, shown_as in entries:
-            expected[allele] = variant, shown_as, *carried[variant]
-    joined = neighbours(carried, phase_sets, clinvar, wanted)
-    for variant, genotype in joined.items():
+            expected[allele] = variant, shown_as, letters.get(variant, carried[variant][0]), carried[variant][1]
+    for variant, genotype in {**{letter: letters[letter] for letter in letters.keys() - carried.keys()}, **joined}.items():
         if genotype:
-            for allele, clnsig in clinvar[variant]:
+            for allele, clnsig in clinvar.get(variant, ()):
                 if shown_as := reported_as(clnsig, wanted):
                     expected[allele] = variant, shown_as, genotype, "."
     if not expected or not rows:

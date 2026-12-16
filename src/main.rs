@@ -506,9 +506,10 @@ struct InputVariant {
     ref_base: u8,
     /// The alleles in the genotype, with the VCF allele indices that it refers to them with.
     /// A single reference base (index 0) is one too: ClinVar has variants that the reference genome has.
-    /// A change of several letters is here as a whole and letter by letter, and two alleles can share
-    /// a letter.
+    /// Two alleles can share a letter: with `GC -> AC,AA` and 1/2, both copies have `G -> A`.
     carried: BTreeMap<VariantKey, Vec<usize>>,
+    /// The letters of changes of several letters, except those that are in `carried`
+    letters: BTreeMap<VariantKey, Vec<usize>>,
     /// The sample carries an insertion or deletion that ClinVar may have further to the left
     not_left_aligned: bool,
     genotype: String,
@@ -568,13 +569,19 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
         .filter_map(|&index| alts.get(index.checked_sub(1)?))
         .any(|alt| is_not_left_aligned(ref_allele, alt));
     let mut carried: BTreeMap<VariantKey, Vec<usize>> = BTreeMap::new();
+    let mut parts = Vec::new();
     for index in indices {
         let allele = if index == 0 { Some(&REFERENCE_ALLELE) } else { alts.get(index - 1) };
         let Some(key) = allele.map(|allele| variant_key(&chr, pos, ref_allele, allele)) else { continue };
-        for letter in single_letters(&key) {
-            carried.entry(letter).or_default().push(index);
-        }
+        parts.extend(single_letters(&key).into_iter().map(|letter| (index, letter)));
         carried.entry(key).or_default().push(index);
+    }
+    let mut letters: BTreeMap<VariantKey, Vec<usize>> = BTreeMap::new();
+    for (index, letter) in parts {
+        match carried.get_mut(&letter) {
+            Some(indices) => indices.push(index),
+            None => letters.entry(letter).or_default().push(index),
+        }
     }
 
     Some(InputVariant {
@@ -582,6 +589,7 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
         pos,
         ref_base: ref_allele.bytes().next()?.to_ascii_uppercase(),
         carried,
+        letters,
         not_left_aligned,
         phase_set: sample_value("PS").filter(|set| !matches!(*set, "" | ".")).map(str::to_string),
         genotype,
@@ -627,6 +635,26 @@ fn share_a_copy(calls: &[&LetterCall]) -> Option<bool> {
     let is_shared = (0..copies).any(|copy| partial.iter().all(|call| call.copies()[copy]));
     let is_complete = !partial.iter().any(|call| call.genotype.contains('.'));
     (is_shared || is_complete).then_some(is_shared)
+}
+
+/// `share_a_copy` for letters with one or more calls each, and the calls that it is from. A letter
+/// has several calls where records of the input overlap, and each of them can be the one that shows
+/// the letters together.
+fn best_calls<'a>(letters: &[&'a Vec<LetterCall>]) -> Option<(Option<bool>, Vec<&'a LetterCall>)> {
+    let choose = |line: usize, calls: &'a Vec<LetterCall>| {
+        let on_every_copy = calls.iter().find(|call| call.is_on_every_copy());
+        on_every_copy.or_else(|| calls.iter().find(|call| call.line == line)).unwrap_or(&calls[0])
+    };
+    let lines: BTreeSet<usize> = letters.iter().flat_map(|calls| calls.iter()).map(|call| call.line).collect();
+    let answers = lines.into_iter().map(|line| {
+        let calls: Vec<&LetterCall> = letters.iter().map(|&calls| choose(line, calls)).collect();
+        (share_a_copy(&calls), calls)
+    });
+    answers.max_by_key(|(answer, _)| match answer {
+        Some(true) => 2,
+        None => 1,
+        Some(false) => 0,
+    })
 }
 
 /// Chromosome lengths in GRCh37 and GRCh38. No chromosome has the same length in both.
@@ -770,7 +798,7 @@ fn check_input_vcf(
             } else {
                 input.uncalled += 1;
             }
-            input.seen.extend(variant.carried.keys().map(fingerprint));
+            input.seen.extend(variant.carried.keys().chain(variant.letters.keys()).map(fingerprint));
             first_chromosome.get_or_insert_with(|| variant.chr.clone());
             input.seen.insert(fingerprint(&(variant.chr, variant.pos)));
         }
@@ -1195,22 +1223,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut final_records = Vec::new();
     let (mut same_base, mut other_base) = (0, 0);
     let split_letters: HashSet<&VariantKey> = clinvar.split.iter().flat_map(|(letters, _)| letters).collect();
-    let mut letter_calls: HashMap<VariantKey, LetterCall> = HashMap::new();
+    let mut letter_calls: HashMap<VariantKey, Vec<LetterCall>> = HashMap::new();
+    let (mut reported, mut found_as_letters) = (HashSet::new(), Vec::new());
     for (line_number, line) in open_text(input_path)?.lines().enumerate() {
         let Some(variant) = parse_input_line(&line?) else { continue };
         if input.skips_mt && variant.chr == "MT" {
             continue;
         }
-        for (key, allele_indices) in variant.carried {
+        let letters = variant.letters.into_iter().map(|(key, indices)| (key, indices, true));
+        for (key, allele_indices, is_letter) in
+            variant.carried.into_iter().map(|(key, indices)| (key, indices, false)).chain(letters)
+        {
             if let Some(record) = clinvar.records.get(&key) {
-                final_records.push(FinalRecord {
+                let found = FinalRecord {
                     clinvar: record.clone(),
                     annotation: Annotation::default(),
                     genotype: variant.genotype.clone(),
                     allele_indices: allele_indices.clone(),
                     failed_filters: variant.failed_filters.clone(),
                     frequencies: PopulationFrequencies::default(),
-                });
+                };
+                if is_letter {
+                    found_as_letters.push((key.clone(), found));
+                } else {
+                    reported.insert(key.clone());
+                    final_records.push(found);
+                }
             }
             if split_letters.contains(&key) {
                 let call = LetterCall {
@@ -1220,7 +1258,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     phase_set: variant.phase_set.clone(),
                     failed_filters: variant.failed_filters.clone(),
                 };
-                letter_calls.insert(key, call);
+                letter_calls.entry(key).or_default().push(call);
             }
         }
         match clinvar.reference_bases.get(&(variant.chr, variant.pos)) {
@@ -1229,11 +1267,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    // A letter with a record of its own is in the report with that one.
+    for (key, found) in found_as_letters {
+        if reported.insert(key) {
+            final_records.push(found);
+        }
+    }
     let mut undecided = Vec::new();
     for (letters, record) in &clinvar.split {
-        let calls: Option<Vec<&LetterCall>> = letters.iter().map(|letter| letter_calls.get(letter)).collect();
-        let Some(calls) = calls else { continue };
-        match share_a_copy(&calls) {
+        let calls: Option<Vec<&Vec<LetterCall>>> = letters.iter().map(|letter| letter_calls.get(letter)).collect();
+        let Some((is_shared, calls)) = calls.and_then(|calls| best_calls(&calls)) else { continue };
+        match is_shared {
             Some(true) => {
                 let call = calls.iter().find(|call| !call.is_on_every_copy()).unwrap_or(&calls[0]);
                 let filters: BTreeSet<&str> =
@@ -2166,17 +2210,44 @@ mod tests {
     }
 
     #[test]
-    fn an_input_change_of_several_letters_is_also_carried_letter_by_letter() {
-        let carried = |alts: &str, genotype: &str| {
+    fn an_input_change_of_several_letters_is_also_read_letter_by_letter() {
+        let read = |alts: &str, genotype: &str| {
             let line = format!("1\t100\t.\tCA\t{alts}\t.\tPASS\t.\tGT\t{genotype}");
-            let carried = parse_input_line(&line).unwrap().carried;
-            carried.into_iter().map(|((_, pos, r, a), indices)| format!("{pos}{r}>{a} {indices:?}")).collect::<Vec<_>>()
+            let variant = parse_input_line(&line).unwrap();
+            [variant.carried, variant.letters].map(|changes| {
+                let text = changes.into_iter().map(|((_, pos, r, a), indices)| format!("{pos}{r}>{a} {indices:?}"));
+                text.collect::<Vec<_>>().join(", ")
+            })
         };
-        assert_eq!(carried("TG", "0/1"), ["100C>T [1]", "100CA>TG [1]", "101A>G [1]"]);
-        // Both alleles have the first letter.
-        assert_eq!(carried("TG,TA", "1/2"), ["100C>T [1, 2]", "100CA>TG [1]", "101A>G [1]"]);
-        assert_eq!(carried("TG", "0/0"), [""; 0]);
-        assert_eq!(carried("C", "0/1"), ["101A> [1]"]);
+        assert_eq!(read("TG", "0/1"), ["100CA>TG [1]", "100C>T [1], 101A>G [1]"]);
+        // Both alleles have the first letter, and one of them has only that.
+        assert_eq!(read("TG,TA", "1/2"), ["100C>T [2, 1], 100CA>TG [1]", "101A>G [1]"]);
+        // Both alleles have the first letter, next to another one.
+        assert_eq!(read("TG,TC", "1/2"), ["100CA>TC [2], 100CA>TG [1]", "100C>T [1, 2], 101A>C [2], 101A>G [1]"]);
+        assert_eq!(read("TG", "0/0"), ["", ""]);
+        assert_eq!(read("C", "0/1"), ["101A> [1]", ""]);
+    }
+
+    /// The input has `CA -> TG` on one copy, and `A -> G` in a record of its own as well.
+    #[test]
+    fn each_call_of_a_letter_can_show_the_letters_together() {
+        let call = |line: usize, genotype: &str| LetterCall {
+            line,
+            genotype: genotype.to_string(),
+            allele_indices: vec![1],
+            phase_set: None,
+            failed_filters: None,
+        };
+        for (first, second, expected) in [
+            (vec![call(1, "0/1")], vec![call(1, "0/1"), call(2, "0/1")], Some(true)),
+            (vec![call(2, "0/1")], vec![call(1, "0/1"), call(2, "0/1")], Some(true)),
+            (vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "1|1")], Some(true)),
+            (vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "1|0")], Some(true)),
+            (vec![call(3, "0/1")], vec![call(1, "0/1"), call(2, "0/1")], None),
+            (vec![call(3, "1|0")], vec![call(1, "0|1")], Some(false)),
+        ] {
+            assert_eq!(best_calls(&[&first, &second]).unwrap().0, expected, "{first:?} {second:?}");
+        }
     }
 
     #[test]

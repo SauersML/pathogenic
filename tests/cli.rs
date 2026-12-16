@@ -214,6 +214,23 @@ fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
         [["1000", "A", "G", "0|1", "Heterozygous"], ["3500", "CA", "TG", "0/1", "Heterozygous"]]
     );
     assert!(!report(&dir, "_report.md").contains("changes of several letters"));
+
+    // Two alleles of one record have the letter, or it has a record of its own too.
+    for (name, records, expected) in [
+        ("both_alleles", "chr1\t999\t.\tCA\tTG,CG\t.\tPASS\t.\tGT\t1/2\t./.\n", ["1/2", "Homozygous"]),
+        (
+            "own_record",
+            "chr1\t999\t.\tCA\tTG\t.\tPASS\t.\tGT\t0/1\t./.\nchr1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\t./.\n",
+            ["1/1", "Homozygous"],
+        ),
+    ] {
+        let kept: String = sample().split_inclusive('\n').filter(|line| !line.starts_with("chr1\t1000\t")).collect();
+        let (dir, output) = run(name, &(kept + records), &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut rows = csv_rows(&dir);
+        rows.retain(|row| row["Position"] == "1000");
+        assert_eq!(values(&rows, &["Genotype", "Zygosity"]), [expected], "{name}");
+    }
 }
 
 #[test]
