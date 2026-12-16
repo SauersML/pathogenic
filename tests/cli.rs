@@ -171,6 +171,68 @@ fn an_insertion_that_is_not_left_aligned_gives_a_warning() {
     assert!(!report(&dir, "_report.md").contains("not left-aligned"));
 }
 
+/// ClinVar has `CA -> TG` at 3500 as one variant, and the input has a record for each letter.
+#[test]
+fn neighbouring_letters_on_one_copy_are_reported_as_clinvars_change() {
+    for (name, first, second, expected) in [
+        ("both", "1/1", "1/1", Some(["1/1", "Homozygous", "LowQual"])),
+        ("one_on_both", "1/1", "0/1", Some(["0/1", "Heterozygous", "LowQual"])),
+        ("in_phase", "1|0", "1|0", Some(["1|0", "Heterozygous", "LowQual"])),
+        ("apart", "1|0", "0|1", None),
+        ("undecided", "0/1", "0/1", None),
+        ("one_letter", "0/1", "0/0", None),
+        ("one_letter_left_out", "1/1", "", None),
+    ] {
+        let mut input = sample() + &format!("chr1\t3500\t.\tC\tT\t.\tPASS\t.\tGT\t{first}\t./.\n");
+        if !second.is_empty() {
+            input += &format!("chr1\t3501\t.\tA\tG\t.\tLowQual\t.\tGT\t{second}\t./.\n");
+        }
+        let (dir, output) = run(&format!("letters_{name}"), &input, &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut rows = csv_rows(&dir);
+        rows.retain(|row| row["Position"] == "3500");
+        assert_eq!(values(&rows, &["Genotype", "Zygosity", "Failed Filters"]), Vec::from_iter(expected), "{name}");
+        assert!(rows.iter().all(|row| row["Reference Allele"] == "CA" && row["Alternate Allele"] == "TG"));
+
+        let markdown = report(&dir, "_report.md");
+        assert_eq!(markdown.contains("The sample may carry 1 changes of several letters"), name == "undecided", "{name}");
+        assert_eq!(markdown.contains("1:3500 CA -> TG (Pathogenic)"), name == "undecided", "{name}");
+    }
+}
+
+/// ClinVar has `A -> G` at 1000 and `CA -> TG` at 3500, and the input has both in longer changes.
+#[test]
+fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
+    let input = sample().replace("chr1\t1000\t.\tA\tG\t", "chr1\t999\t.\tCA\tTG\t")
+        + "chr1\t3500\t.\tCAG\tTGC\t.\tPASS\t.\tGT\t0/1\t./.\n";
+    let (dir, output) = run("one_record", &input, &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut rows = csv_rows(&dir);
+    rows.retain(|row| ["999", "1000", "3500"].contains(&row["Position"].as_str()));
+    assert_eq!(
+        values(&rows, &["Position", "Reference Allele", "Alternate Allele", "Genotype", "Zygosity"]),
+        [["1000", "A", "G", "0|1", "Heterozygous"], ["3500", "CA", "TG", "0/1", "Heterozygous"]]
+    );
+    assert!(!report(&dir, "_report.md").contains("changes of several letters"));
+
+    // Two alleles of one record have the letter, or it has a record of its own too.
+    for (name, records, expected) in [
+        ("both_alleles", "chr1\t999\t.\tCA\tTG,CG\t.\tPASS\t.\tGT\t1/2\t./.\n", ["1/2", "Homozygous"]),
+        (
+            "own_record",
+            "chr1\t999\t.\tCA\tTG\t.\tPASS\t.\tGT\t0/1\t./.\nchr1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\t./.\n",
+            ["1/1", "Homozygous"],
+        ),
+    ] {
+        let kept: String = sample().split_inclusive('\n').filter(|line| !line.starts_with("chr1\t1000\t")).collect();
+        let (dir, output) = run(name, &(kept + records), &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut rows = csv_rows(&dir);
+        rows.retain(|row| row["Position"] == "1000");
+        assert_eq!(values(&rows, &["Genotype", "Zygosity"]), [expected], "{name}");
+    }
+}
+
 #[test]
 fn flags_add_the_other_classes() {
     let (dir, output) = run("all_classes", &sample(), &["--vus", "--benign", "--markdown-report=false"]);

@@ -133,6 +133,8 @@ Only alleles in the genotype (GT) of the first sample count. A record with no ca
 
 Variants are compared by the bases that they remove and add, not by how a file writes them, so `CTT -> CTTT` next to another allele in one record matches `C -> CT`. Insertions and deletions in repeats must be left-aligned in the input, which most variant callers do. `bcftools norm -f reference.fa -m -any` does it for any file, also where an insertion shares its record with another allele and cannot be moved on its own. The reports warn when the sample has insertions or deletions that are not left-aligned.
 
+A change of several neighbouring letters, such as `CA -> TG`, can be one record or one for each letter, in ClinVar and in the input. If the input has one record, the tool also looks up each letter by itself. Next to another change, the effect of a letter can differ from what ClinVar says about it alone. If ClinVar has one record and the input several, the tool reports ClinVar's record if one copy of the chromosome certainly has all the letters: at most one of them is not on every copy, or their genotypes are phased (`0|1`, with the same `PS`) and share a copy. If the input does not say, a warning names ClinVar's record instead. The genotype in the report is that of a letter that is not on every copy, if there is one.
+
 ### Checks on the input
 
 An empty report reads like good news, so the tool stops with an error when the input cannot support one:
@@ -153,8 +155,6 @@ Downloads are kept in `clinvar_data/` and used again. ClinVar changes every week
 ### What is not detected
 
 A variant that is missing from the report has not been ruled out. The tool does not see positions that the input file leaves out, large deletions and duplications, or repeat expansions.
-
-ClinVar can have a change of several neighbouring letters as one record, such as `CA -> TG`, where the input file has one record for each letter. The tool does not put the letters together, so it does not report ClinVar's record, and `bcftools norm` does not help. Three public genomes had 48 to 62 such changes each, none of them pathogenic.
 
 At some positions the reference genome itself has the variant. GRCh37 has factor V Leiden, for example, and ClinVar then gives `.` as the alternate allele. The tool reports such single bases if they are risk factors or drug responses and the input file has a call there. A file that lists only the differences from the reference leaves the position out when both copies have the variant, so the report cannot show it. Pathogenic records of this kind are not reported: some are changes that ClinVar could not write as an alternate allele, such as repeat expansions, and would match everyone.
 
