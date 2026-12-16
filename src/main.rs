@@ -146,6 +146,11 @@ fn normalize_chromosome(chrom: &str) -> String {
     canonical.to_string()
 }
 
+/// Whether an allele is written in bases, and not as `<DEL>`, `*` or `.`
+fn is_bases(allele: &str) -> bool {
+    !allele.is_empty() && allele.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 /// One change to the reference: chromosome, position, removed bases, added bases
 type VariantKey = (String, u32, String, String);
 
@@ -158,7 +163,6 @@ type VariantKey = (String, u32, String, String);
 /// several ALT alleles has a REF that covers them all. All of these give the
 /// same key. Alleles that are not bases, such as `<DEL>`, are kept as they are.
 fn variant_key(chr: &str, pos: u32, ref_allele: &str, alt_allele: &str) -> VariantKey {
-    let is_bases = |allele: &str| !allele.is_empty() && allele.bytes().all(|b| b.is_ascii_alphabetic());
     if !is_bases(ref_allele) || !is_bases(alt_allele) {
         return (chr.to_string(), pos, ref_allele.to_ascii_uppercase(), alt_allele.to_string());
     }
@@ -167,6 +171,15 @@ fn variant_key(chr: &str, pos: u32, ref_allele: &str, alt_allele: &str) -> Varia
     let (r, a) = (&r[..r.len() - suffix], &a[..a.len() - suffix]);
     let prefix = r.bytes().zip(a.bytes()).take_while(|(x, y)| x == y).count();
     (chr.to_string(), pos + prefix as u32, r[prefix..].to_string(), a[prefix..].to_string())
+}
+
+/// Whether an insertion or deletion could move left by at least one base, which is
+/// so when the shorter allele is the end of the longer one (`A -> AA`, `C -> CAC`).
+/// How far it can move depends on bases that the record does not show, so its key
+/// may not be the one of ClinVar's record, which is always as far left as possible.
+fn is_not_left_aligned(ref_allele: &str, alt_allele: &str) -> bool {
+    let (r, a) = (ref_allele.to_ascii_uppercase(), alt_allele.to_ascii_uppercase());
+    is_bases(&r) && is_bases(&a) && r.len() != a.len() && (r.ends_with(&a) || a.ends_with(&r))
 }
 
 /// ClinVar's ALT where the reference genome itself has the variant
@@ -468,6 +481,8 @@ struct InputVariant {
     /// The alleles in the genotype, by the VCF allele index that it refers to them with.
     /// A single reference base (index 0) is one too: ClinVar has variants that the reference genome has.
     carried: Vec<(usize, VariantKey)>,
+    /// The sample carries an insertion or deletion that ClinVar may have further to the left
+    not_left_aligned: bool,
     genotype: String,
     /// The filters that this call failed, from FILTER and the sample's FT
     failed_filters: Option<String>,
@@ -518,6 +533,10 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
     let mut indices: Vec<usize> = parse_gt(&genotype).into_iter().flatten().filter(|&index| index >= first_index).collect();
     indices.sort_unstable();
     indices.dedup();
+    let not_left_aligned = indices
+        .iter()
+        .filter_map(|&index| alts.get(index.checked_sub(1)?))
+        .any(|alt| is_not_left_aligned(ref_allele, alt));
     let carried = indices
         .into_iter()
         .filter_map(|index| {
@@ -531,6 +550,7 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
         pos,
         ref_base: ref_allele.bytes().next()?.to_ascii_uppercase(),
         carried,
+        not_left_aligned,
         genotype,
         failed_filters: (!failed_filters.is_empty()).then(|| failed_filters.join(";")),
     })
@@ -650,7 +670,7 @@ fn check_input_vcf(
     let mut contigs = Vec::new();
     let mut samples: Vec<String> = Vec::new();
     let mut input = InputSummary::default();
-    let (mut invalid, mut skipped_mt, mut partial) = (0, 0, 0);
+    let (mut invalid, mut skipped_mt, mut partial, mut not_left_aligned) = (0, 0, 0, 0);
     let mut first_chromosome = None;
     let mut has_known_chromosome = false;
     for line in open_text(path)?.lines() {
@@ -670,6 +690,7 @@ fn check_input_vcf(
                 continue;
             }
             input.records += 1;
+            not_left_aligned += usize::from(variant.not_left_aligned);
             if variant.is_called() {
                 has_known_chromosome |= get_chromosome_order(&variant.chr) < OTHER_CHROMOSOME;
                 partial += usize::from(parse_gt(&variant.genotype).contains(&None));
@@ -725,6 +746,11 @@ fn check_input_vcf(
     }
     if partial > 0 {
         warnings.push(format!("{partial} records have a partial genotype call such as 0/. or 1/.; the missing copy could not be evaluated."));
+    }
+    if not_left_aligned > 0 {
+        warnings.push(format!(
+            "{not_left_aligned} records have an insertion or deletion that is not left-aligned. ClinVar's record of it may be missed. `bcftools norm -f reference.fa -m -any` writes all of them as ClinVar does."
+        ));
     }
     Ok(input)
 }
@@ -1983,6 +2009,30 @@ mod tests {
         for ((pos, r, a), (key_pos, removed, added)) in cases {
             let expected = ("1".to_string(), key_pos, removed.to_string(), added.to_string());
             assert_eq!(variant_key("1", pos, r, a), expected, "{pos} {r} -> {a}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_can_move_left_is_noticed() {
+        for (r, a, expected) in [
+            ("A", "AA", true),
+            ("aa", "A", true),
+            ("C", "CAC", true),
+            ("TCTT", "T", true),
+            ("C", "CA", false),
+            ("CTT", "CTTT", false),
+            ("ATCT", "A", false),
+            ("A", "G", false),
+            ("AT", "GT", false),
+            ("A", "<DEL>", false),
+            ("A", "*", false),
+        ] {
+            assert_eq!(is_not_left_aligned(r, a), expected, "{r} -> {a}");
+        }
+        // Only alleles in the genotype count, and the reference allele is no change.
+        for (genotype, expected) in [("0/2", true), ("2/2", true), ("0/1", false), ("0/0", false), ("./.", false)] {
+            let line = format!("1\t100\t.\tC\tT,CAC\t.\tPASS\t.\tGT\t{genotype}");
+            assert_eq!(parse_input_line(&line).unwrap().not_left_aligned, expected, "{genotype}");
         }
     }
 

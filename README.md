@@ -10,6 +10,8 @@ With [Rust](https://rustup.rs) installed, this puts the program `pathogenic` int
 cargo install --locked --git https://github.com/SauersML/pathogenic
 ```
 
+On Linux the build needs the OpenSSL headers: `sudo apt-get install pkg-config libssl-dev` on Debian and Ubuntu.
+
 ## Usage
 
 ```bash
@@ -129,7 +131,7 @@ Where `analysis_type` is `standard`, or names what the flags added: `vus`, `beni
 
 Only alleles in the genotype (GT) of the first sample count. A record with no call (no GT field, no sample column, or a missing call such as `./.`) is not evaluated: nothing says the sample carries its alleles. The number of such records is printed and written to the statistics file and the markdown summary.
 
-Variants are compared by the bases that they remove and add, not by how a file writes them, so `CTT -> CTTT` next to another allele in one record matches `C -> CT`. Insertions and deletions in repeats must be left-aligned in the input, which most variant callers do (`bcftools norm` does it for any file).
+Variants are compared by the bases that they remove and add, not by how a file writes them, so `CTT -> CTTT` next to another allele in one record matches `C -> CT`. Insertions and deletions in repeats must be left-aligned in the input, which most variant callers do. `bcftools norm -f reference.fa -m -any` does it for any file, also where an insertion shares its record with another allele and cannot be moved on its own. The reports warn when the sample has insertions or deletions that are not left-aligned.
 
 ### Checks on the input
 
@@ -140,7 +142,7 @@ An empty report reads like good news, so the tool stops with an error when the i
 - no chromosome has a name the tool knows (1-22, X, Y, MT, with or without `chr`)
 - the file has no VCF records
 
-Other problems are printed and listed under "Warnings" in the reports: records without a call or with a partial one, more than one sample (only the first is read), variants that failed the input's own filters, hg19's `chrM` (another sequence than the one ClinVar uses, so it is skipped), a file that seems cut off, and a local ClinVar release older than 90 days.
+Other problems are printed and listed under "Warnings" in the reports: records without a call or with a partial one, more than one sample (only the first is read), variants that failed the input's own filters, insertions or deletions that are not left-aligned, hg19's `chrM` (another sequence than the one ClinVar uses, so it is skipped), a file that seems cut off, and a local ClinVar release older than 90 days.
 
 ### Reference data
 
@@ -151,6 +153,8 @@ Downloads are kept in `clinvar_data/` and used again. ClinVar changes every week
 ### What is not detected
 
 A variant that is missing from the report has not been ruled out. The tool does not see positions that the input file leaves out, large deletions and duplications, or repeat expansions.
+
+ClinVar can have a change of several neighbouring letters as one record, such as `CA -> TG`, where the input file has one record for each letter. The tool does not put the letters together, so it does not report ClinVar's record, and `bcftools norm` does not help. Three public genomes had 48 to 62 such changes each, none of them pathogenic.
 
 At some positions the reference genome itself has the variant. GRCh37 has factor V Leiden, for example, and ClinVar then gives `.` as the alternate allele. The tool reports such single bases if they are risk factors or drug responses and the input file has a call there. A file that lists only the differences from the reference leaves the position out when both copies have the variant, so the report cannot show it. Pathogenic records of this kind are not reported: some are changes that ClinVar could not write as an alternate allele, such as repeat expansions, and would match everyone.
 
