@@ -189,7 +189,7 @@ Where `analysis_type` indicates which variant types were included in the report.
 1. **Data Collection**: The tool automatically downloads necessary reference databases:
    - ClinVar VCF (GRCh37 or GRCh38)
    - ClinVar summary TSV for deeper annotation
-   - 1000 Genomes frequency data
+   - 1000 Genomes frequency data from Ensembl. For GRCh37 it comes from release 110, because the GRCh37 file of later releases has GRCh38 positions
 
 2. **Variant Processing**:
    - Parses the user's VCF input
