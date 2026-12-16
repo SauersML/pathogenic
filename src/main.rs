@@ -606,6 +606,8 @@ struct LetterCall {
     allele_indices: Vec<usize>,
     phase_set: Option<String>,
     failed_filters: Option<String>,
+    /// The changes of several letters that the letter is part of, if the record does not have it alone
+    longer: Vec<VariantKey>,
 }
 
 impl LetterCall {
@@ -618,43 +620,42 @@ impl LetterCall {
     fn is_on_every_copy(&self) -> bool {
         !self.copies().contains(&false)
     }
-}
 
-/// Whether one copy of the chromosome has all of the letters. `None` if the calls do not say.
-fn share_a_copy(calls: &[&LetterCall]) -> Option<bool> {
-    let partial: Vec<&LetterCall> = calls.iter().copied().filter(|call| !call.is_on_every_copy()).collect();
-    let Some(first) = partial.first() else { return Some(true) };
-    let copies = first.copies().len();
-    let is_phased = |call: &&LetterCall| {
-        !call.genotype.contains('/') && call.phase_set == first.phase_set && call.copies().len() == copies
-    };
-    // Letters from one record need no phase: each allele in its genotype is one copy.
-    if !partial.iter().all(|call| call.line == first.line) && !partial.iter().all(is_phased) {
-        return None;
+    /// Whether both calls have the copies in the same order: in one record, where each allele in the
+    /// genotype is one copy, or phased with the same PS.
+    fn has_same_order(&self, other: &LetterCall) -> bool {
+        let is_phased = |call: &LetterCall| !call.genotype.contains('/');
+        self.line == other.line
+            || (is_phased(self)
+                && is_phased(other)
+                && self.phase_set == other.phase_set
+                && self.copies().len() == other.copies().len())
     }
-    let is_shared = (0..copies).any(|copy| partial.iter().all(|call| call.copies()[copy]));
-    let is_complete = !partial.iter().any(|call| call.genotype.contains('.'));
-    (is_shared || is_complete).then_some(is_shared)
 }
 
-/// `share_a_copy` for letters with one or more calls each, and the calls that it is from. A letter
-/// has several calls where records of the input overlap, and each of them can be the one that shows
-/// the letters together.
-fn best_calls<'a>(letters: &[&'a Vec<LetterCall>]) -> Option<(Option<bool>, Vec<&'a LetterCall>)> {
-    let choose = |line: usize, calls: &'a Vec<LetterCall>| {
-        let on_every_copy = calls.iter().find(|call| call.is_on_every_copy());
-        on_every_copy.or_else(|| calls.iter().find(|call| call.line == line)).unwrap_or(&calls[0])
+/// Whether one copy of the chromosome has all of the letters, `None` if the calls do not say, and if so
+/// a call for each letter that shows it. A letter has several calls where records of the input overlap.
+fn share_a_copy<'a>(letters: &[&'a [LetterCall]]) -> (Option<bool>, Vec<&'a LetterCall>) {
+    let on_every_copy = |calls: &'a [LetterCall]| calls.iter().find(|call| call.is_on_every_copy());
+    let open = letters.iter().copied().filter(|&calls| on_every_copy(calls).is_none());
+    let open: Vec<&LetterCall> = open.flat_map(|calls| calls.iter()).collect();
+    let Some(first) = open.first() else {
+        return (Some(true), letters.iter().filter_map(|&calls| on_every_copy(calls)).collect());
     };
-    let lines: BTreeSet<usize> = letters.iter().flat_map(|calls| calls.iter()).map(|call| call.line).collect();
-    let answers = lines.into_iter().map(|line| {
-        let calls: Vec<&LetterCall> = letters.iter().map(|&calls| choose(line, calls)).collect();
-        (share_a_copy(&calls), calls)
-    });
-    answers.max_by_key(|(answer, _)| match answer {
-        Some(true) => 2,
-        None => 1,
-        Some(false) => 0,
-    })
+    for call in &open {
+        for copy in 0..call.copies().len() {
+            let on_this_copy = |calls: &'a [LetterCall]| {
+                let is_here = |other: &&LetterCall| call.has_same_order(other) && other.copies()[copy];
+                on_every_copy(calls).or_else(|| calls.iter().find(is_here))
+            };
+            let found = letters.iter().map(|&calls| on_this_copy(calls)).collect::<Option<Vec<_>>>();
+            if let Some(calls) = found {
+                return (Some(true), calls);
+            }
+        }
+    }
+    let is_known = open.iter().all(|call| first.has_same_order(call) && !call.genotype.contains('.'));
+    (is_known.then_some(false), Vec::new())
 }
 
 /// Chromosome lengths in GRCh37 and GRCh38. No chromosome has the same length in both.
@@ -1230,10 +1231,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         if input.skips_mt && variant.chr == "MT" {
             continue;
         }
-        let letters = variant.letters.into_iter().map(|(key, indices)| (key, indices, true));
-        for (key, allele_indices, is_letter) in
-            variant.carried.into_iter().map(|(key, indices)| (key, indices, false)).chain(letters)
-        {
+        let longer_with = |indices: &[usize]| -> Vec<VariantKey> {
+            let has_letter = |alleles: &[usize]| alleles.iter().any(|index| indices.contains(index));
+            let changes = variant.carried.iter().filter(|(change, _)| !single_letters(change).is_empty());
+            changes.filter(|(_, alleles)| has_letter(alleles)).map(|(change, _)| change.clone()).collect()
+        };
+        let letters = variant.letters.into_iter().map(|(key, indices)| (key, longer_with(&indices), indices));
+        let letters: Vec<_> = letters.collect();
+        let whole = variant.carried.into_iter().map(|(key, indices)| (key, Vec::new(), indices));
+        for (key, longer, allele_indices) in whole.chain(letters) {
             if let Some(record) = clinvar.records.get(&key) {
                 let found = FinalRecord {
                     clinvar: record.clone(),
@@ -1243,11 +1249,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                     failed_filters: variant.failed_filters.clone(),
                     frequencies: PopulationFrequencies::default(),
                 };
-                if is_letter {
-                    found_as_letters.push((key.clone(), found));
-                } else {
+                if longer.is_empty() {
                     reported.insert(key.clone());
                     final_records.push(found);
+                } else {
+                    found_as_letters.push((key.clone(), found, longer.clone()));
                 }
             }
             if split_letters.contains(&key) {
@@ -1257,6 +1263,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     allele_indices,
                     phase_set: variant.phase_set.clone(),
                     failed_filters: variant.failed_filters.clone(),
+                    longer,
                 };
                 letter_calls.entry(key).or_default().push(call);
             }
@@ -1267,18 +1274,34 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    let describe = |record: &ClinVarRecord| {
+        format!("{}:{} {} ({})", record.chr, record.pos, record.dna_change(), record.clnsig)
+    };
+    let describe_part = |record: &ClinVarRecord, longer: &[VariantKey]| {
+        let longer: Vec<String> = longer.iter().map(|(_, _, r, a)| format!("{r} -> {a}")).collect();
+        format!("{} in {}", describe(record), longer.join(" and "))
+    };
+    let mut parts = Vec::new();
     // A letter with a record of its own is in the report with that one.
-    for (key, found) in found_as_letters {
+    for (key, found, longer) in found_as_letters {
+        parts.push(describe_part(&found.clinvar, &longer));
         if reported.insert(key) {
             final_records.push(found);
         }
     }
     let mut undecided = Vec::new();
     for (letters, record) in &clinvar.split {
-        let calls: Option<Vec<&Vec<LetterCall>>> = letters.iter().map(|letter| letter_calls.get(letter)).collect();
-        let Some((is_shared, calls)) = calls.and_then(|calls| best_calls(&calls)) else { continue };
+        let calls: Option<Vec<&[LetterCall]>> =
+            letters.iter().map(|letter| letter_calls.get(letter).map(Vec::as_slice)).collect();
+        let Some(calls) = calls else { continue };
+        let (is_shared, calls) = share_a_copy(&calls);
         match is_shared {
             Some(true) => {
+                let has_more = |change: &&VariantKey| single_letters(change).iter().any(|letter| !letters.contains(letter));
+                let longer: BTreeSet<&VariantKey> = calls.iter().flat_map(|call| &call.longer).filter(has_more).collect();
+                if !longer.is_empty() {
+                    parts.push(describe_part(record, &longer.into_iter().cloned().collect::<Vec<_>>()));
+                }
                 let call = calls.iter().find(|call| !call.is_on_every_copy()).unwrap_or(&calls[0]);
                 let filters: BTreeSet<&str> =
                     calls.iter().filter_map(|call| call.failed_filters.as_deref()).flat_map(|f| f.split(';')).collect();
@@ -1292,8 +1315,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 });
             }
             Some(false) => {}
-            None => undecided.push(format!("{}:{} {} ({})", record.chr, record.pos, record.dna_change(), record.clnsig)),
+            None => undecided.push(describe(record)),
         }
+    }
+    if !parts.is_empty() {
+        warnings.push(format!(
+            "The sample has {} of ClinVar's changes as part of a longer change. ClinVar describes each of them alone, and the effect of the longer change can be another one: {}.",
+            parts.len(),
+            parts.join(", ")
+        ));
     }
     if !undecided.is_empty() {
         warnings.push(format!(
@@ -2237,17 +2267,37 @@ mod tests {
             allele_indices: vec![1],
             phase_set: None,
             failed_filters: None,
+            longer: Vec::new(),
         };
-        for (first, second, expected) in [
-            (vec![call(1, "0/1")], vec![call(1, "0/1"), call(2, "0/1")], Some(true)),
-            (vec![call(2, "0/1")], vec![call(1, "0/1"), call(2, "0/1")], Some(true)),
-            (vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "1|1")], Some(true)),
-            (vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "1|0")], Some(true)),
-            (vec![call(3, "0/1")], vec![call(1, "0/1"), call(2, "0/1")], None),
-            (vec![call(3, "1|0")], vec![call(1, "0|1")], Some(false)),
+        for (letters, expected) in [
+            (vec![vec![call(1, "0/1")], vec![call(1, "0/1"), call(2, "0/1")]], Some(true)),
+            (vec![vec![call(2, "0/1")], vec![call(1, "0/1"), call(2, "0/1")]], Some(true)),
+            (vec![vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "1|1")]], Some(true)),
+            (vec![vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "1|0")]], Some(true)),
+            (vec![vec![call(3, "0/1")], vec![call(1, "0/1"), call(2, "0/1")]], None),
+            (vec![vec![call(3, "1|0")], vec![call(1, "0|1")]], Some(false)),
+            (vec![vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "0|1")]], Some(false)),
+            (vec![vec![call(3, "1|0")], vec![call(1, "0|1"), call(2, "0/1")]], None),
+            // `TGG` on one copy and `TGC` on the other, letter by letter: the second copy has all three.
+            (
+                vec![
+                    vec![call(1, "1|0"), call(2, "0|1")],
+                    vec![call(3, "1|0"), call(4, "0|1")],
+                    vec![call(5, "0|1")],
+                ],
+                Some(true),
+            ),
         ] {
-            assert_eq!(best_calls(&[&first, &second]).unwrap().0, expected, "{first:?} {second:?}");
+            let calls: Vec<&[LetterCall]> = letters.iter().map(Vec::as_slice).collect();
+            let (is_shared, chosen) = share_a_copy(&calls);
+            assert_eq!(is_shared, expected, "{letters:?}");
+            assert_eq!(chosen.len(), if expected == Some(true) { letters.len() } else { 0 }, "{letters:?}");
         }
+    }
+
+    /// Letters that have one call each
+    fn one_each(calls: &[LetterCall]) -> Vec<&[LetterCall]> {
+        calls.iter().map(std::slice::from_ref).collect()
     }
 
     #[test]
@@ -2258,6 +2308,7 @@ mod tests {
             allele_indices: allele_indices.to_vec(),
             phase_set: None,
             failed_filters: None,
+            longer: Vec::new(),
         };
         for (calls, expected) in [
             (vec![call(1, "0/1", &[1]), call(1, "0/1", &[1])], Some(true)),
@@ -2270,7 +2321,7 @@ mod tests {
             (vec![call(1, "0|1", &[1]), call(1, "0|1", &[1]), call(2, "0|1", &[1])], Some(true)),
             (vec![call(1, "0|1", &[1]), call(1, "0|1", &[1]), call(2, "1|0", &[1])], Some(false)),
         ] {
-            assert_eq!(share_a_copy(&calls.iter().collect::<Vec<_>>()), expected, "{calls:?}");
+            assert_eq!(share_a_copy(&one_each(&calls)).0, expected, "{calls:?}");
         }
     }
 
@@ -2306,10 +2357,11 @@ mod tests {
                         allele_indices: vec![1],
                         phase_set: set.map(str::to_string),
                         failed_filters: None,
+                        longer: Vec::new(),
                     }
                 })
                 .collect();
-            assert_eq!(share_a_copy(&calls.iter().collect::<Vec<_>>()), expected, "{letters:?}");
+            assert_eq!(share_a_copy(&one_each(&calls)).0, expected, "{letters:?}");
         }
     }
 

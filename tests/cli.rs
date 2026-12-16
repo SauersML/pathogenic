@@ -233,6 +233,58 @@ fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
     }
 }
 
+/// Records of the first sample, given as `POS REF ALT GT`
+fn records(calls: &[&str]) -> String {
+    let record = |call: &&str| {
+        let fields: Vec<&str> = call.split(' ').collect();
+        format!("chr1\t{}\t.\t{}\t{}\t.\tPASS\t.\tGT\t{}\t./.\n", fields[0], fields[1], fields[2], fields[3])
+    };
+    calls.iter().map(record).collect()
+}
+
+/// ClinVar has `G -> A` at 3701. In the codon TGG it makes the stop codon TGA, but with `GG -> CA`
+/// the codon is TCA, which is no stop.
+#[test]
+fn a_variant_inside_a_longer_change_is_named_in_a_warning() {
+    for (name, calls, position, expected) in [
+        ("letter", &["3700 GG CA 0/1"][..], "3701", Some("1:3701 G -> A (Pathogenic) in GG -> CA.")),
+        ("letters", &["3500 CAG TGC 0/1"], "3500", Some("1:3500 CA -> TG (Pathogenic) in CAG -> TGC.")),
+        ("also_alone", &["3700 GG CA 0/1", "3701 G A 1/1"], "3701", Some("1:3701 G -> A (Pathogenic) in GG -> CA.")),
+        // One copy has the letter alone.
+        ("one_alone", &["3700 GG CA,GA 1/2"], "3701", None),
+        ("alone", &["3701 G A 0/1"], "3701", None),
+    ] {
+        let (dir, output) = run(&format!("inside_{name}"), &(sample() + &records(calls)), &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(csv_rows(&dir).iter().filter(|row| row["Position"] == position).count(), 1, "{name}");
+        let markdown = report(&dir, "_report.md");
+        let warning = "The sample has 1 of ClinVar's changes as part of a longer change.";
+        assert_eq!(markdown.contains(warning), expected.is_some(), "{name}: {markdown}");
+        assert!(expected.is_none_or(|text| markdown.contains(text)), "{name}: {markdown}");
+    }
+}
+
+/// ClinVar has `CAG -> TGC` at 3600, and one copy of the sample has all three letters. The input has
+/// two records for a letter, one for each copy.
+#[test]
+fn letters_with_two_records_each_are_put_together_on_their_copy() {
+    let mut found = Vec::new();
+    for (name, calls) in [
+        // The copies are TGG and TGC.
+        ("letters", &["3600 C T 1|0", "3600 C T 0|1", "3601 A G 1|0", "3601 A G 0|1", "3602 G C 0|1"][..]),
+        // The copies are TGC and TGG.
+        ("overlap", &["3600 CA TG 0|1", "3600 C T 1|0", "3601 AG GC 1|0"]),
+    ] {
+        let (dir, output) = run(&format!("two_records_{name}"), &(sample() + &records(calls)), &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut rows = csv_rows(&dir);
+        rows.retain(|row| row["Position"] == "3600");
+        let columns = ["Reference Allele", "Alternate Allele", "Genotype", "Zygosity"];
+        found.push(format!("{name}: {}", values(&rows, &columns).concat().join(" ")));
+    }
+    assert_eq!(found, ["letters: CAG TGC 0|1 Heterozygous", "overlap: CAG TGC 1|0 Heterozygous"]);
+}
+
 #[test]
 fn flags_add_the_other_classes() {
     let (dir, output) = run("all_classes", &sample(), &["--vus", "--benign", "--markdown-report=false"]);
