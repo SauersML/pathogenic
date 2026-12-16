@@ -9,6 +9,9 @@
 1	4000	5	T	C	.	.	ALLELEID=15;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE4:5
 1	5000	6	A	T	.	.	ALLELEID=16;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE5:6
 1	5500	7	C	T	.	.	ALLELEID=17;CLNREVSTAT=no_assertion_criteria_provided;CLNSIG=Likely_pathogenic;GENEINFO=GENE6:7
+1	7500	21	G	A	.	.	ALLELEID=31;CLNDN=Drug_one_response_-_Toxicity;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=drug_response;GENEINFO=GENE10:11
+1	169519049	642	T	.	.	.	ALLELEID=15681;CLNDN=Thrombophilia_due_to_factor_V_Leiden;CLNREVSTAT=reviewed_by_expert_panel;CLNSIG=drug_response;GENEINFO=F5:2153
+1	169549811	642	C	T	.	.	ALLELEID=15681;CLNDN=Thrombophilia_due_to_factor_V_Leiden;CLNREVSTAT=reviewed_by_expert_panel;CLNSIG=drug_response;GENEINFO=F5:2153
 2	8000	8	A	C	.	.	ALLELEID=18;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;GENEINFO=GENE7:8
 X	6000	9	G	T	.	.	ALLELEID=19;CLNREVSTAT=reviewed_by_expert_panel;CLNSIG=Pathogenic;GENEINFO=GENE8:9
 MT	7000	10	A	G	.	.	ALLELEID=20;CLNREVSTAT=practice_guideline;CLNSIG=Pathogenic;GENEINFO=GENE9:10

@@ -4,23 +4,44 @@ on:
     branches: [swarm/pathogenic-check]
 permissions:
   contents: read
+env:
+  CARGO_TERM_COLOR: never
 jobs:
-  classes:
+  real:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
-      - run: |
-          for b in 38 37; do
-            curl -sSfo cv.gz https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh$b/clinvar.vcf.gz
-            zcat cv.gz | grep -v '^#' | awk -F'\t' -v b=$b '
-              { sig = "none"; if (match($8, /CLNSIG=[^;]*/)) sig = substr($8, RSTART + 7, RLENGTH - 7)
-                n++; whole[sig]++; m = split(sig, t, /[\/|]/); for (i = 1; i <= m; i++) term[t[i]]++
-                if ($5 ~ /,/) multi++
-                if ($5 == ".") { dot[sig]++; len[length($4)]++; if (sig ~ /^(Likely_)?[Pp]athogenic|risk|drug|assoc|protect/) print "DOTREC", b, $1, $2, $3, $4, $5, substr($8, 1, 700) }
-                if ($3 == 642 || $3 == 226007) print "F5", b, $0
-                if (sig == "drug_response" && $8 ~ /reviewed_by_expert/ && k++ < 6) print "DRUG", b, substr($0, 1, 500) }
-              END { print "TOTAL", b, n, "multi", multi + 0
-                for (s in term) print "TERM", b, term[s], s
-                for (s in dot) print "DOTCLASS", b, dot[s], s; for (l in len) print "DOTLEN", b, len[l], l
-                if (b == 38) for (s in whole) if (s ~ /risk|drug|assoc|protect|sensitiv|ffect|other/) print "VALUE", b, whole[s], s }' | sort -k1,2 -k3,3nr
-          done
+      - uses: actions/checkout@v6
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Run on well-known public variants and on an input of the size of a genome
+        run: |
+          input() { printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n'; while read -r c p r a g; do printf '%s\t%s\t.\t%s\t%s\t.\tPASS\t.\tGT\t%s\n' $c $p $r $a $g; done; }
+          run() { /usr/bin/time -v target/release/pathogenic_variant_finder --build $1 --input $2 $3 > out.txt 2> err.txt || { cat out.txt; tail -5 err.txt; exit 1; }
+            echo "=== $1 $2 $3"; grep -E 'ClinVar release|agree|WARN|Found freq|matched variants|Parsed' out.txt; grep -E 'Maximum resident|Elapsed' err.txt; }
+          # factor V Leiden, DPYD (drug response only), HFE C282Y
+          printf '1 97450058 C T 0/1\n1 169549811 C T 0/1\n6 26092913 G A 0/1\n' | input > leiden38.vcf
+          printf '1 97915614 C T 0/1\n1 169519049 T C 0/1\n6 26093141 G A 0/1\n' | input > leiden37.vcf
+          # nobody's risk factor: two copies of the usual base at factor V, and HFE C282Y
+          printf '1 169549811 C T 0/0\n6 26092913 G A 0/1\n' | input > none38.vcf
+          printf '1 169519049 T C 1/1\n6 26093141 G A 0/1\n' | input > none37.vcf
+          for b in 38 37; do run GRCh$b leiden$b.vcf; run GRCh$b none$b.vcf; done
+          # every variant of the 1000 Genomes file up to 4.5 million, as if one person had them all
+          zcat clinvar_data/1000GENOMES-phase_3_GRCH38.vcf.gz | awk -F'\t' -v OFS='\t' '
+            /^##/ { print; next } /^#/ { print $0, "FORMAT", "S"; next }
+            NR % 19 == 0 { $8 = "."; print $0, "GT:AD:DP:GQ:PL", "0/1:15,15:30:99:400,0,400"; if (++n == 4500000) exit }' > genome38.vcf || true
+          ls -la genome38.vcf; tail -1 genome38.vcf
+          run GRCh38 genome38.vcf
+          run GRCh38 genome38.vcf --vus
+          python3 - <<'PYEND'
+          import csv, glob, collections
+          for path in sorted(glob.glob('reports/*.csv')):
+              rows = list(csv.DictReader(open(path)))
+              print('===', path, len(rows), collections.Counter(r['Significance Category'] for r in rows))
+              if len(rows) < 20:
+                  for r in rows:
+                      print(*(r[c][:90] for c in ('Chromosome', 'Position', 'Reference Allele', 'Alternate Allele', 'Gene', 'Clinical Significance', 'Is Alt Pathogenic', 'Genotype', 'Zygosity', 'Review Stars', 'CLNDN', 'AF_EUR')), sep=' ; ')
+              else:
+                  print(collections.Counter(r['Clinical Significance'] for r in rows if r['Significance Category'] == 'risk_or_drug_response').most_common(12))
+          PYEND
+          for f in reports/leiden3[78]*_report.md; do echo "=== $f"; sed -n '/^## Summary/,/^---/p;/^## Risk Factors/,/^### Detailed/p' $f | cut -c1-600; done

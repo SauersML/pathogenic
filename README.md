@@ -106,7 +106,9 @@ The tool reads the terms of the record's `CLNSIG` field (separated by `/` and `|
 - **uncertain**: `Uncertain_significance` and its sub-levels `VUS-high`, `VUS-mid`, `VUS-low`
 - **benign**: `Benign`, `Likely_benign`
 
-A record is **conflicting** when ClinVar says so (`Conflicting_classifications_of_pathogenicity`, formerly `Conflicting_interpretations_of_pathogenicity`) or when its terms come from more than one tier, for example both a pathogenic and a benign term. That is ClinVar's own rule for its aggregate classification. A conflicting record is never counted as pathogenic or benign; it is reported with `--include-vus` in its own category. Terms outside the three tiers (`drug_response`, `risk_factor`, `association`, `not_provided`, risk-allele terms, ...) do not change a record's tier, and a record with none of the tier terms is not reported.
+A record is **conflicting** when ClinVar says so (`Conflicting_classifications_of_pathogenicity`, formerly `Conflicting_interpretations_of_pathogenicity`) or when its terms come from more than one tier, for example both a pathogenic and a benign term. That is ClinVar's own rule for its aggregate classification. A conflicting record is never counted as pathogenic or benign; it is reported with `--include-vus` in its own category.
+
+Terms outside the three tiers do not change a record's tier. Those about a risk or a drug response are `drug_response`, `risk_factor`, `association`, `protective`, `Likely_risk_allele` and `Established_risk_allele`. A record that has one of them, and is not in a tier that is reported, is listed under **risk factors and drug response**, apart from the pathogenic variants. That includes factor V Leiden, which ClinVar classifies as `drug_response`. Records with only other terms (`not_provided`, `other`, `Affects`, `Uncertain_risk_allele`, ...) are not reported.
 
 ## Output
 
@@ -119,7 +121,7 @@ The CSV report contains detailed information about all identified variants with 
 - Chromosome, Position, Reference Allele, Alternate Allele
 - Clinical Significance
 - Is Alt Pathogenic
-- Significance Category (pathogenic, benign, vus, conflicting)
+- Significance Category (pathogenic, risk_or_drug_response, benign, vus, conflicting)
 - Gene (every gene that ClinVar lists for the variant, separated by `|`)
 - ClinVar Allele ID
 - Clinical Disease Name (CLNDN)
@@ -182,7 +184,7 @@ Output files follow this naming convention:
 [input_filename]_[analysis_type]_[timestamp]_report.md
 ```
 
-Where `analysis_type` indicates which variant types were included in the report.
+Where `analysis_type` is `standard`, or names what the flags added: `vus`, `benign` or `vus_benign`.
 
 ## How It Works
 
@@ -223,7 +225,9 @@ Downloads are kept in `clinvar_data/` and used again. ClinVar changes every week
 
 ### What is not detected
 
-A variant that is missing from the report has not been ruled out. The tool does not see positions that the input file leaves out, large deletions and duplications, repeat expansions, or positions where the reference genome itself has the disease-associated base. It does not report records that ClinVar describes only as a risk factor, a drug response or an association.
+A variant that is missing from the report has not been ruled out. The tool does not see positions that the input file leaves out, large deletions and duplications, or repeat expansions.
+
+At some positions the reference genome itself has the variant. GRCh37 has factor V Leiden, for example, and ClinVar then gives `.` as the alternate allele. The tool reports such single bases if they are risk factors or drug responses and the input file has a call there. A file that lists only the differences from the reference leaves the position out when both copies have the variant, so the report cannot show it. Pathogenic records of this kind are not reported: some are changes that ClinVar could not write as an alternate allele, such as repeat expansions, and would match everyone.
 
 ## Logging
 
