@@ -166,6 +166,16 @@ def kind(ref, alt):
     return "deletion" if len(ref) > len(alt) else "insertion"
 
 
+def can_move_left(old):
+    """Whether the input wrote this change so that the program warns about it. `old` is bcftools'
+    CHROM|POS|REF|ALTS|INDEX of a record that it split or moved, or "." for one it left alone."""
+    if old == ".":
+        return False
+    _, _, ref, alts, *index = old.split("|")
+    alt = alts.split(",")[int(index[0]) - 1 if index else 0]
+    return len(ref) != len(alt) and (ref.endswith(alt) or alt.endswith(ref))
+
+
 def differences(rows, expected):
     """What the program left out, what it added, and where class or copies differ."""
     rows = [row for row in rows if row["Alternate Allele"] != "."]
@@ -227,7 +237,10 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
 
     where = {allele: (*variant, shown_as, genotype, old) for allele, (variant, shown_as, genotype, old) in expected.items()}
     if missed:
-        say("   missed:", dict(collections.Counter(kind(*where[allele][2:4]) for allele in missed)))
+        silent = [allele for allele in missed if not can_move_left(where[allele][-1])]
+        say("   missed:", dict(collections.Counter(kind(*where[allele][2:4]) for allele in missed)),
+            f"of these without a warning: {len(silent)}")
+        show(path, silent, where)
         show(path, missed, where)
     if invented:
         found = {row["ClinVar Allele ID"]: (row["Chromosome"], int(row["Position"]), row["Reference Allele"], row["Alternate Allele"],

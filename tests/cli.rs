@@ -156,6 +156,21 @@ fn reports_the_carried_pathogenic_variants() {
     }
 }
 
+/// ClinVar has the insertion in this repeat as `C -> CT` at 2000. Written at the repeat's
+/// other end it is not found, and the report has to say that this can happen.
+#[test]
+fn an_insertion_that_is_not_left_aligned_gives_a_warning() {
+    let input = sample().replace("2000\t.\tCTT\tC,CTTT", "2003\t.\tT\tG,TT");
+    let (dir, output) = run("not_left_aligned", &input, &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(csv_rows(&dir).iter().all(|row| row["Position"] != "2000"));
+    let warning = "- 1 records have an insertion or deletion that is not left-aligned.";
+    assert!(report(&dir, "_report.md").contains(warning));
+
+    let (dir, _) = run("left_aligned", &sample(), &[]);
+    assert!(!report(&dir, "_report.md").contains("not left-aligned"));
+}
+
 #[test]
 fn flags_add_the_other_classes() {
     let (dir, output) = run("all_classes", &sample(), &["--vus", "--benign", "--markdown-report=false"]);
