@@ -264,19 +264,25 @@ fn a_variant_inside_a_longer_change_is_named_in_a_warning() {
     }
 }
 
-/// ClinVar has `CAG -> TGC` at 3600. One copy of the sample has TGG and the other TGC, and the input
-/// has a record for each letter of each copy.
+/// ClinVar has `CAG -> TGC` at 3600, and one copy of the sample has all three letters. The input has
+/// two records for a letter, one for each copy.
 #[test]
 fn letters_with_two_records_each_are_put_together_on_their_copy() {
-    let calls = ["3600 C T 1|0", "3600 C T 0|1", "3601 A G 1|0", "3601 A G 0|1", "3602 G C 0|1"];
-    let (dir, output) = run("two_records_each", &(sample() + &records(&calls)), &[]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let mut rows = csv_rows(&dir);
-    rows.retain(|row| row["Position"] == "3600");
-    assert_eq!(
-        values(&rows, &["Reference Allele", "Alternate Allele", "Genotype", "Zygosity"]),
-        [["CAG", "TGC", "0|1", "Heterozygous"]]
-    );
+    let mut found = Vec::new();
+    for (name, calls) in [
+        // The copies are TGG and TGC.
+        ("letters", &["3600 C T 1|0", "3600 C T 0|1", "3601 A G 1|0", "3601 A G 0|1", "3602 G C 0|1"][..]),
+        // The copies are TGC and TGG.
+        ("overlap", &["3600 CA TG 0|1", "3600 C T 1|0", "3601 AG GC 1|0"]),
+    ] {
+        let (dir, output) = run(&format!("two_records_{name}"), &(sample() + &records(calls)), &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut rows = csv_rows(&dir);
+        rows.retain(|row| row["Position"] == "3600");
+        let columns = ["Reference Allele", "Alternate Allele", "Genotype", "Zygosity"];
+        found.push(format!("{name}: {}", values(&rows, &columns).concat().join(" ")));
+    }
+    assert_eq!(found, ["letters: CAG TGC 0|1 Heterozygous", "overlap: CAG TGC 1|0 Heterozygous"]);
 }
 
 #[test]
