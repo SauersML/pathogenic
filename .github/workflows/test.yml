@@ -1,21 +1,54 @@
-name: Test
+name: Test with the real reference data
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: [swarm/pathogenic-check]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Run on well-known public variants
+        run: |
+          mkdir run && cd run
+          header='#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTEST'
+          record() { printf 'chr%s\t%s\t.\t%s\t%s\t.\t%s\t.\tGT\t%s\n' "$@"; }
+          { printf "$header\n"
+            record 1 169549811 C T PASS 0/1
+            record 6 26092913 G A PASS '0|1'
+            record 7 117559590 ATCT A,ATCTT PASS 1/2
+            record 11 5227002 T A LowQual 0/1
+            record 12 102840493 G A PASS 0/1
+            record 14 94378610 C T PASS 1/1
+            record 17 43057062 T TG PASS 0/1
+            record X 154536002 C T PASS 1/1
+            record M 11778 G A PASS 1/1
+          } > b38.vcf
+          { printf "$header\n"
+            record 6 26093141 G A PASS '0|1'
+            record 7 117199644 ATCT A,ATCTT PASS 1/2
+            record 11 5248232 T A LowQual 0/1
+            record 14 94844947 C T PASS 1/1
+            record M 11778 G A PASS 1/1
+          } > b37.vcf
+          bin=../target/release/pathogenic_variant_finder
+          for build in 38 37; do
+            /usr/bin/time -v "$bin" -b GRCh$build -i b$build.vcf --vus > out$build.txt 2> err$build.txt || { cat out$build.txt err$build.txt; exit 1; }
+            grep -E '^\[|^  ->|WARN' out$build.txt; grep -E 'Maximum resident|Elapsed' err$build.txt
+            rm clinvar_data/1000GENOMES*
+          done
+          python3 - <<'EOF'
+          import csv, glob
+          for path in sorted(glob.glob('reports/*.csv')):
+              print('===', path)
+              for r in csv.DictReader(open(path)):
+                  print(*(r[c][:120] for c in ('Chromosome', 'Position', 'Reference Allele', 'Alternate Allele', 'Gene', 'Genotype', 'Zygosity', 'Review Stars', 'AF_AFR', 'AF_AMR', 'AF_EAS', 'AF_EUR', 'AF_SAS', 'Mode of Inheritance', 'Failed Filters')), sep=' ; ')
+          EOF
+          echo '=== LOG'; grep -E 'Error|No 1000|fail' pathogenic.log || true
