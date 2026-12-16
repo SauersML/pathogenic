@@ -200,6 +200,22 @@ fn neighbouring_letters_on_one_copy_are_reported_as_clinvars_change() {
     }
 }
 
+/// ClinVar has `A -> G` at 1000 and `CA -> TG` at 3500, and the input has both in longer changes.
+#[test]
+fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
+    let input = sample().replace("chr1\t1000\t.\tA\tG\t", "chr1\t999\t.\tCA\tTG\t")
+        + "chr1\t3500\t.\tCAG\tTGC\t.\tPASS\t.\tGT\t0/1\t./.\n";
+    let (dir, output) = run("one_record", &input, &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut rows = csv_rows(&dir);
+    rows.retain(|row| ["999", "1000", "3500"].contains(&row["Position"].as_str()));
+    assert_eq!(
+        values(&rows, &["Position", "Reference Allele", "Alternate Allele", "Genotype", "Zygosity"]),
+        [["1000", "A", "G", "0|1", "Heterozygous"], ["3500", "CA", "TG", "0/1", "Heterozygous"]]
+    );
+    assert!(!report(&dir, "_report.md").contains("changes of several letters"));
+}
+
 #[test]
 fn flags_add_the_other_classes() {
     let (dir, output) = run("all_classes", &sample(), &["--vus", "--benign", "--markdown-report=false"]);

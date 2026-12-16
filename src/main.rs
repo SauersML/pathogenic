@@ -436,8 +436,8 @@ struct ClinVarMatches {
     release: String,
     /// The records of the requested classes for alleles that the sample carries
     records: HashMap<VariantKey, ClinVarRecord>,
-    /// The records for changes of several letters, where the sample has each letter as a change
-    /// of its own, with those letters
+    /// The records for changes of several letters that the input has in another way, with those
+    /// letters. The sample has all of them, but not always on the same copy.
     split: Vec<(Vec<VariantKey>, ClinVarRecord)>,
     /// ClinVar's reference base at the input's positions
     reference_bases: HashMap<(String, u32), u8>,
@@ -504,9 +504,11 @@ struct InputVariant {
     pos: u32,
     /// The first base of REF as written in the record
     ref_base: u8,
-    /// The alleles in the genotype, by the VCF allele index that it refers to them with.
+    /// The alleles in the genotype, with the VCF allele indices that it refers to them with.
     /// A single reference base (index 0) is one too: ClinVar has variants that the reference genome has.
-    carried: Vec<(usize, VariantKey)>,
+    /// A change of several letters is here as a whole and letter by letter, and two alleles can share
+    /// a letter.
+    carried: BTreeMap<VariantKey, Vec<usize>>,
     /// The sample carries an insertion or deletion that ClinVar may have further to the left
     not_left_aligned: bool,
     genotype: String,
@@ -565,13 +567,15 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
         .iter()
         .filter_map(|&index| alts.get(index.checked_sub(1)?))
         .any(|alt| is_not_left_aligned(ref_allele, alt));
-    let carried = indices
-        .into_iter()
-        .filter_map(|index| {
-            let allele = if index == 0 { REFERENCE_ALLELE } else { alts.get(index - 1)? };
-            Some((index, variant_key(&chr, pos, ref_allele, allele)))
-        })
-        .collect();
+    let mut carried: BTreeMap<VariantKey, Vec<usize>> = BTreeMap::new();
+    for index in indices {
+        let allele = if index == 0 { Some(&REFERENCE_ALLELE) } else { alts.get(index - 1) };
+        let Some(key) = allele.map(|allele| variant_key(&chr, pos, ref_allele, allele)) else { continue };
+        for letter in single_letters(&key) {
+            carried.entry(letter).or_default().push(index);
+        }
+        carried.entry(key).or_default().push(index);
+    }
 
     Some(InputVariant {
         chr,
@@ -588,8 +592,10 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
 /// The call that has one letter of a longer change
 #[derive(Debug, Clone)]
 struct LetterCall {
+    /// The input line that the call is from
+    line: usize,
     genotype: String,
-    allele_index: usize,
+    allele_indices: Vec<usize>,
     phase_set: Option<String>,
     failed_filters: Option<String>,
 }
@@ -597,7 +603,8 @@ struct LetterCall {
 impl LetterCall {
     /// For each copy of the chromosome, whether it has the letter
     fn copies(&self) -> Vec<bool> {
-        parse_gt(&self.genotype).into_iter().map(|allele| allele == Some(self.allele_index)).collect()
+        let has_letter = |allele: Option<usize>| allele.is_some_and(|index| self.allele_indices.contains(&index));
+        parse_gt(&self.genotype).into_iter().map(has_letter).collect()
     }
 
     fn is_on_every_copy(&self) -> bool {
@@ -608,14 +615,13 @@ impl LetterCall {
 /// Whether one copy of the chromosome has all of the letters. `None` if the calls do not say.
 fn share_a_copy(calls: &[&LetterCall]) -> Option<bool> {
     let partial: Vec<&LetterCall> = calls.iter().copied().filter(|call| !call.is_on_every_copy()).collect();
-    if partial.len() < 2 {
-        return Some(true);
-    }
-    let (copies, phase_set) = (partial[0].copies().len(), &partial[0].phase_set);
+    let Some(first) = partial.first() else { return Some(true) };
+    let copies = first.copies().len();
     let is_phased = |call: &&LetterCall| {
-        !call.genotype.contains('/') && call.phase_set == *phase_set && call.copies().len() == copies
+        !call.genotype.contains('/') && call.phase_set == first.phase_set && call.copies().len() == copies
     };
-    if !partial.iter().all(is_phased) {
+    // Letters from one record need no phase: each allele in its genotype is one copy.
+    if !partial.iter().all(|call| call.line == first.line) && !partial.iter().all(is_phased) {
         return None;
     }
     let is_shared = (0..copies).any(|copy| partial.iter().all(|call| call.copies()[copy]));
@@ -764,7 +770,7 @@ fn check_input_vcf(
             } else {
                 input.uncalled += 1;
             }
-            input.seen.extend(variant.carried.iter().map(|(_, key)| fingerprint(key)));
+            input.seen.extend(variant.carried.keys().map(fingerprint));
             first_chromosome.get_or_insert_with(|| variant.chr.clone());
             input.seen.insert(fingerprint(&(variant.chr, variant.pos)));
         }
@@ -999,15 +1005,15 @@ struct FinalRecord {
     clinvar: ClinVarRecord,
     annotation: Annotation,
     genotype: String,
-    /// VCF allele index of the variant in the input record, which `genotype` refers to
-    allele_index: usize,
+    /// VCF allele indices of the variant in the input record, which `genotype` refers to
+    allele_indices: Vec<usize>,
     failed_filters: Option<String>,
     frequencies: PopulationFrequencies,
 }
 
 impl FinalRecord {
     fn zygosity(&self) -> Zygosity {
-        Zygosity::of(&self.genotype, self.allele_index, &self.clinvar.chr)
+        Zygosity::of(&self.genotype, &self.allele_indices, &self.clinvar.chr)
     }
 
     /// The annotation in the TSV column `name`
@@ -1043,14 +1049,14 @@ enum Zygosity {
 }
 
 impl Zygosity {
-    /// Count the copies of `allele_index` (the VCF allele index) in the
+    /// Count the copies of `allele_indices` (the VCF allele indices) in the
     /// call against the call's ploidy. A call with a missing allele ("1/.")
     /// cannot say whether the other copy carries the variant, so it is Unknown.
     /// Many callers write diploid calls on Y and the mitochondrion, which do not
     /// come in two copies.
-    fn of(genotype: &str, allele_index: usize, chr: &str) -> Zygosity {
+    fn of(genotype: &str, allele_indices: &[usize], chr: &str) -> Zygosity {
         let alleles = parse_gt(genotype);
-        let copies = alleles.iter().filter(|&&allele| allele == Some(allele_index)).count();
+        let copies = alleles.iter().flatten().filter(|index| allele_indices.contains(index)).count();
         if copies == 0 || alleles.contains(&None) {
             return Zygosity::Unknown;
         }
@@ -1190,26 +1196,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (mut same_base, mut other_base) = (0, 0);
     let split_letters: HashSet<&VariantKey> = clinvar.split.iter().flat_map(|(letters, _)| letters).collect();
     let mut letter_calls: HashMap<VariantKey, LetterCall> = HashMap::new();
-    for line in open_text(input_path)?.lines() {
+    for (line_number, line) in open_text(input_path)?.lines().enumerate() {
         let Some(variant) = parse_input_line(&line?) else { continue };
         if input.skips_mt && variant.chr == "MT" {
             continue;
         }
-        for (allele_index, key) in variant.carried {
+        for (key, allele_indices) in variant.carried {
             if let Some(record) = clinvar.records.get(&key) {
                 final_records.push(FinalRecord {
                     clinvar: record.clone(),
                     annotation: Annotation::default(),
                     genotype: variant.genotype.clone(),
-                    allele_index,
+                    allele_indices: allele_indices.clone(),
                     failed_filters: variant.failed_filters.clone(),
                     frequencies: PopulationFrequencies::default(),
                 });
             }
             if split_letters.contains(&key) {
                 let call = LetterCall {
+                    line: line_number,
                     genotype: variant.genotype.clone(),
-                    allele_index,
+                    allele_indices,
                     phase_set: variant.phase_set.clone(),
                     failed_filters: variant.failed_filters.clone(),
                 };
@@ -1235,7 +1242,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     clinvar: record.clone(),
                     annotation: Annotation::default(),
                     genotype: call.genotype.clone(),
-                    allele_index: call.allele_index,
+                    allele_indices: call.allele_indices.clone(),
                     failed_filters: (!filters.is_empty()).then(|| filters.into_iter().collect::<Vec<_>>().join(";")),
                     frequencies: PopulationFrequencies::default(),
                 });
@@ -1246,7 +1253,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if !undecided.is_empty() {
         warnings.push(format!(
-            "The sample may carry {} changes of several letters that ClinVar has as one variant. The input has a record for each letter and does not say whether they are on the same copy of the chromosome, so these are not in the report: {}.",
+            "The sample may carry {} changes of several letters that ClinVar has as one variant. The input has the letters in several records and does not say whether they are on the same copy of the chromosome, so these are not in the report: {}.",
             undecided.len(),
             undecided.join(", ")
         ));
@@ -1918,7 +1925,7 @@ mod tests {
             },
             annotation: Annotation::default(),
             genotype: "0/1".to_string(),
-            allele_index: 1,
+            allele_indices: vec![1],
             failed_filters: None,
             frequencies: PopulationFrequencies::default(),
         }
@@ -2018,19 +2025,20 @@ mod tests {
             ("MT", "0/1", 1, Heteroplasmic),
         ];
         for (chr, genotype, allele_index, expected) in cases {
-            assert_eq!(Zygosity::of(genotype, allele_index, chr), expected, "{chr} {genotype} allele {allele_index}");
+            assert_eq!(Zygosity::of(genotype, &[allele_index], chr), expected, "{chr} {genotype} allele {allele_index}");
         }
+        assert_eq!(Zygosity::of("1/2", &[1, 2], "1"), Homozygous);
     }
 
     #[test]
     fn phased_and_multiallelic_calls_mark_the_alleles_they_hold() {
-        let allele = |index: usize, alt: &str| (index, variant_key("1", 100, "A", alt));
+        let allele = |index: usize, alt: &str| (variant_key("1", 100, "A", alt), vec![index]);
         let carried = |genotype: &str| {
             parse_input_line(&format!("1\t100\t.\tA\tG,T\t.\tPASS\t.\tGT\t{genotype}")).unwrap().carried
         };
-        assert_eq!(carried("0|2"), vec![allele(0, REFERENCE_ALLELE), allele(2, "T")]);
-        assert_eq!(carried("2/1"), vec![allele(1, "G"), allele(2, "T")]);
-        assert_eq!(carried("1/1"), vec![allele(1, "G")]);
+        assert_eq!(carried("0|2"), BTreeMap::from([allele(0, REFERENCE_ALLELE), allele(2, "T")]));
+        assert_eq!(carried("2/1"), BTreeMap::from([allele(1, "G"), allele(2, "T")]));
+        assert_eq!(carried("1/1"), BTreeMap::from([allele(1, "G")]));
         // An index without an ALT allele is a malformed call, not a variant.
         assert!(carried("3/3").is_empty());
     }
@@ -2064,7 +2072,7 @@ mod tests {
         }
         let hom_ref = parse_input_line("1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/0").unwrap();
         assert!(hom_ref.is_called());
-        assert_eq!(hom_ref.carried, vec![(0, variant_key("1", 100, "A", REFERENCE_ALLELE))]);
+        assert_eq!(hom_ref.carried, BTreeMap::from([(variant_key("1", 100, "A", REFERENCE_ALLELE), vec![0])]));
     }
 
     #[test]
@@ -2158,6 +2166,44 @@ mod tests {
     }
 
     #[test]
+    fn an_input_change_of_several_letters_is_also_carried_letter_by_letter() {
+        let carried = |alts: &str, genotype: &str| {
+            let line = format!("1\t100\t.\tCA\t{alts}\t.\tPASS\t.\tGT\t{genotype}");
+            let carried = parse_input_line(&line).unwrap().carried;
+            carried.into_iter().map(|((_, pos, r, a), indices)| format!("{pos}{r}>{a} {indices:?}")).collect::<Vec<_>>()
+        };
+        assert_eq!(carried("TG", "0/1"), ["100C>T [1]", "100CA>TG [1]", "101A>G [1]"]);
+        // Both alleles have the first letter.
+        assert_eq!(carried("TG,TA", "1/2"), ["100C>T [1, 2]", "100CA>TG [1]", "101A>G [1]"]);
+        assert_eq!(carried("TG", "0/0"), [""; 0]);
+        assert_eq!(carried("C", "0/1"), ["101A> [1]"]);
+    }
+
+    #[test]
+    fn letters_from_one_record_need_no_phase() {
+        let call = |line: usize, genotype: &str, allele_indices: &[usize]| LetterCall {
+            line,
+            genotype: genotype.to_string(),
+            allele_indices: allele_indices.to_vec(),
+            phase_set: None,
+            failed_filters: None,
+        };
+        for (calls, expected) in [
+            (vec![call(1, "0/1", &[1]), call(1, "0/1", &[1])], Some(true)),
+            (vec![call(1, "./1", &[1]), call(1, "./1", &[1])], Some(true)),
+            (vec![call(1, "1/2", &[1]), call(1, "1/2", &[2])], Some(false)),
+            (vec![call(1, "1/2", &[1, 2]), call(1, "1/2", &[2])], Some(true)),
+            (vec![call(1, "0/1", &[1]), call(1, "0/1", &[1]), call(2, "1/1", &[1])], Some(true)),
+            (vec![call(1, "0/1", &[1]), call(1, "0/1", &[1]), call(2, "0/1", &[1])], None),
+            (vec![call(1, "0/1", &[1]), call(2, "0|1", &[1])], None),
+            (vec![call(1, "0|1", &[1]), call(1, "0|1", &[1]), call(2, "0|1", &[1])], Some(true)),
+            (vec![call(1, "0|1", &[1]), call(1, "0|1", &[1]), call(2, "1|0", &[1])], Some(false)),
+        ] {
+            assert_eq!(share_a_copy(&calls.iter().collect::<Vec<_>>()), expected, "{calls:?}");
+        }
+    }
+
+    #[test]
     fn phase_decides_whether_letters_share_a_copy() {
         // Each letter as its genotype, with `:` and the phase set if it has one. The allele is 1.
         for (letters, expected) in [
@@ -2180,11 +2226,13 @@ mod tests {
         ] {
             let calls: Vec<LetterCall> = letters
                 .iter()
-                .map(|letter| {
+                .enumerate()
+                .map(|(line, letter)| {
                     let (genotype, set) = letter.split_once(':').map_or((*letter, None), |(gt, set)| (gt, Some(set)));
                     LetterCall {
+                        line,
                         genotype: genotype.to_string(),
-                        allele_index: 1,
+                        allele_indices: vec![1],
                         phase_set: set.map(str::to_string),
                         failed_filters: None,
                     }
