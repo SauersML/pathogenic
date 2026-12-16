@@ -890,7 +890,7 @@ fn load_population_frequencies(
         .read_index()
         .map_err(|e| format!("Failed to read {}: {e}", index_path.display()))?;
     // This reader gives whole lines. The VCF reader of noodles stops at an empty INFO entry
-    // (";;"), and in this file most records with clinical flags have one.
+    // (";;"), which some common pathogenic variants have in this file, such as HFE C282Y.
     let mut reader = csi::io::IndexedReader::new(File::open(vcf_path)?, index);
 
     let positions: HashSet<(&str, u32)> = wanted.iter().map(|(chr, pos, _, _)| (chr.as_str(), *pos)).collect();
