@@ -154,6 +154,8 @@ Downloads are kept in `clinvar_data/` and used again. ClinVar changes every week
 
 A variant that is missing from the report has not been ruled out. The tool does not see positions that the input file leaves out, large deletions and duplications, or repeat expansions.
 
+ClinVar can have a change of several neighbouring letters as one record, such as `CA -> TG`, where the input file has one record for each letter. The tool does not put the letters together, so it does not report ClinVar's record, and `bcftools norm` does not help. Three public genomes had 48 to 62 such changes each, none of them pathogenic.
+
 At some positions the reference genome itself has the variant. GRCh37 has factor V Leiden, for example, and ClinVar then gives `.` as the alternate allele. The tool reports such single bases if they are risk factors or drug responses and the input file has a call there. A file that lists only the differences from the reference leaves the position out when both copies have the variant, so the report cannot show it. Pathogenic records of this kind are not reported: some are changes that ClinVar could not write as an alternate allele, such as repeat expansions, and would match everyone.
 
 ## Logging
