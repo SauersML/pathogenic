@@ -18,7 +18,7 @@ jobs:
         run: |
           input() { printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n'; while read -r c p r a g; do printf '%s\t%s\t.\t%s\t%s\t.\tPASS\t.\tGT\t%s\n' $c $p $r $a $g; done; }
           run() { /usr/bin/time -v target/release/pathogenic_variant_finder --build $1 --input $2 $3 > out.txt 2> err.txt || { cat out.txt; tail -5 err.txt; exit 1; }
-            echo "=== $1 $2 $3"; grep -E 'ClinVar release|agree|WARN|Found freq|matched variants|Parsed' out.txt; grep -E 'Maximum resident|Elapsed' err.txt; }
+            echo "=== $1 $2 $3"; grep -E 'Read |ClinVar release|agree|WARN|Found freq|matched variants|Parsed' out.txt; grep -E 'Maximum resident|Elapsed' err.txt; }
           # factor V Leiden, DPYD (drug response only), HFE C282Y
           printf '1 97450058 C T 0/1\n1 169549811 C T 0/1\n6 26092913 G A 0/1\n' | input > leiden38.vcf
           printf '1 97915614 C T 0/1\n1 169519049 T C 0/1\n6 26093141 G A 0/1\n' | input > leiden37.vcf
