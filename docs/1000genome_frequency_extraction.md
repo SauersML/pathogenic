@@ -1,5 +1,7 @@
 # 1000 Genomes Frequency Extraction in Pathogenic Variant Finder
 
+> The code excerpts explain the design. The current code is in `src/main.rs` and can differ from them.
+
 This document provides a detailed explanation of how population allele frequencies are extracted from the 1000 Genomes Project data in the Pathogenic Variant Finder tool, a component that has historically been prone to issues during updates and functional improvements.
 
 ## Overview

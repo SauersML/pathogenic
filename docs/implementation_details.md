@@ -1,5 +1,7 @@
 # Pathogenic Variant Finder: Implementation Details
 
+> The code excerpts explain the design. The current code is in `src/main.rs` and can differ from them.
+
 This document provides an in-depth explanation of how the Pathogenic Variant Finder tool works, including its architecture, data flow, and key implementation details.
 
 ## Table of Contents

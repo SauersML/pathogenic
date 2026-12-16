@@ -1,0 +1,4 @@
+MeasureSetID	MeasureSetAcc	MeasureSetVersion	AlleleID	MeasureType	CanonicalSPDI	GRCh37_Chromosome	GRCh37_PositionVCF	GRCh37_ReferenceAlleleVCF	GRCh37_AlternateAlleleVCF	GRCh37_Start	GRCh37_Stop	GRCh38_Chromosome	GRCh38_PositionVCF	GRCh38_ReferenceAlleleVCF	GRCh38_AlternateAlleleVCF	GRCh38_Start	GRCh38_Stop	MolecularConsequence	FunctionalConsequence	ModeOfInheritance	PreferredValues	Citations	Comments	FamilyData	RecordStatus	ClinicalSignificance	ReviewStatus	Description	DateLastEvaluated
+1			11									1	1000	A	G			missense variant		Autosomal recessive inheritance	NM_000001.1(GENE1):c.1A>G (p.Met1Val)	101;102;101	"A ""quoted"" comment"		current			Pathogenic	2019-05-01
+1			11									1	1000	A	G			missense variant		Autosomal dominant inheritance	NM_000001.1(GENE1):c.1A>G (p.Met1Val)	102;103			current			Pathogenic	2021-05-01
+2			99																						current				

@@ -12,7 +12,6 @@ This tool analyzes VCF (Variant Call Format) files to identify potentially patho
 - **Population Frequency Integration**: Incorporates allele frequencies from 1000 Genomes (global and by population)
 - **High Performance**:
   - Parallel processing using Rayon's work-stealing thread pool
-  - Efficient file handling with memory-mapped files
   - Parallel chunk downloads for reference databases
 - **Rich Annotation**: Provides comprehensive annotations including:
   - Clinical significance classifications
@@ -121,7 +120,7 @@ The CSV report contains detailed information about all identified variants with 
 - Clinical Significance
 - Is Alt Pathogenic
 - Significance Category (pathogenic, benign, vus, conflicting)
-- Gene
+- Gene (every gene that ClinVar lists for the variant, separated by `|`)
 - ClinVar Allele ID
 - Clinical Disease Name (CLNDN)
 - Genotype
@@ -138,7 +137,11 @@ The CSV report contains detailed information about all identified variants with 
   - Record Status
   - Description
   - Date Last Evaluated
- 
+- Zygosity
+- Failed Filters: the input file's own quality filters that the call failed (`FILTER` and the sample's `FT`)
+
+The detailed annotations come from a snapshot of ClinVar in this repository, which has a row for each condition of a variant. A field lists the distinct values of all rows, separated by `; `. The snapshot can be older than the ClinVar VCF, which decides the classification. An empty frequency means that there are no data, not that the frequency is zero.
+
 Depending on available data, many of these fields may not be available.
 
 ### 2. Statistics Text File
@@ -160,7 +163,7 @@ A comprehensive, human-readable markdown report that includes:
 - Summary statistics with variant counts by category
 - Table of contents linking to different sections
 - Detailed variant information organized by clinical significance
-- Variants grouped by gene with sortable tables
+- Tables of the variants, sorted by position
 - Detailed information about each variant including:
   - Location, DNA change, and genotype
   - Clinical significance and disease associations
@@ -195,11 +198,32 @@ Where `analysis_type` indicates which variant types were included in the report.
    - Integrates 1000 Genomes allele frequency data
    - Adds detailed annotations from ClinVar summary data
 
+   Each allele is compared in its shortest form, as ClinVar writes it, so `CTT -> CTTT` next to another allele in one record matches `C -> CT`. Insertions and deletions in repeats must be left-aligned in the input, which most variant callers do (`bcftools norm` does it for any file).
+
 3. **Output Generation**:
    - Sorts variants by chromosome and position
    - Outputs comprehensive CSV with all annotations
    - Generates a statistics file summarizing the analysis
    - Creates a detailed markdown report with interactive sections (unless disabled)
+
+### Checks on the input
+
+An empty report reads like good news, so the tool stops with an error when the input cannot support one:
+
+- the chromosome lengths in the header, or the reference bases at positions that ClinVar has too, are not those of `--build`
+- no record has a genotype call
+- no chromosome has a name the tool knows (1-22, X, Y, MT, with or without `chr`)
+- the file has no VCF records
+
+Other problems are printed and listed under "Warnings" in the reports: records without a call or with a partial one, more than one sample (only the first is read), variants that failed the input's own filters, hg19's `chrM` (another sequence than the one ClinVar uses, so it is skipped), a file that seems cut off, and a local ClinVar release older than 90 days.
+
+### Reference data
+
+Downloads are kept in `clinvar_data/` and used again. ClinVar changes every week: to get the current release, delete `clinvar_data/clinvar_GRCH38.vcf.gz` (or `clinvar_GRCH37.vcf.gz`) and run the tool again. The reports name the release they used.
+
+### What is not detected
+
+A variant that is missing from the report has not been ruled out. The tool does not see positions that the input file leaves out, large deletions and duplications, repeat expansions, or positions where the reference genome itself has the disease-associated base. It does not report records that ClinVar describes only as a risk factor, a drug response or an association.
 
 ## Logging
 
@@ -220,7 +244,7 @@ Do not use this for clinical purposes.
 - I might have written a bug in the code.
 - Your input file might be wrong.
 - Your input file may be right, but different somehow than the files I tested on.
-- I did not test this extensively. In fact, there are no unit tests. (Though I did run an integration test via other tooling.)
+- I did not test this extensively. The automated tests (`cargo test`) use small synthetic files.
 - You might have done something wrong. For example, you entered the wrong genome build.
 - The data in the database might be wrong about pathogenicity of some variant.
 - You don't know how to interpret the results.

@@ -1,5 +1,7 @@
 # Parallel Processing in Pathogenic Variant Finder
 
+> The code excerpts explain the design. The current code is in `src/main.rs` and can differ from them.
+
 This document details how the Pathogenic Variant Finder leverages Rust's parallel processing capabilities, primarily through the Rayon library, to achieve high performance when processing genomic data.
 
 ## Overview of Parallel Processing Strategy
