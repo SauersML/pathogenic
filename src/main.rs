@@ -159,7 +159,7 @@ type VariantKey = (String, u32, String, String);
 fn variant_key(chr: &str, pos: u32, ref_allele: &str, alt_allele: &str) -> VariantKey {
     let is_bases = |allele: &str| !allele.is_empty() && allele.bytes().all(|b| b.is_ascii_alphabetic());
     if !is_bases(ref_allele) || !is_bases(alt_allele) {
-        return (chr.to_string(), pos, ref_allele.to_string(), alt_allele.to_string());
+        return (chr.to_string(), pos, ref_allele.to_ascii_uppercase(), alt_allele.to_string());
     }
     let (r, a) = (ref_allele.to_ascii_uppercase(), alt_allele.to_ascii_uppercase());
     let suffix = r.bytes().rev().zip(a.bytes().rev()).take_while(|(x, y)| x == y).count();
@@ -167,6 +167,9 @@ fn variant_key(chr: &str, pos: u32, ref_allele: &str, alt_allele: &str) -> Varia
     let prefix = r.bytes().zip(a.bytes()).take_while(|(x, y)| x == y).count();
     (chr.to_string(), pos + prefix as u32, r[prefix..].to_string(), a[prefix..].to_string())
 }
+
+/// ClinVar's ALT where the reference genome itself has the variant
+const REFERENCE_ALLELE: &str = ".";
 
 /// A specialized type for records from the ClinVar VCF
 #[derive(Debug, Clone)]
@@ -192,9 +195,15 @@ impl ClinVarRecord {
     fn key(&self) -> VariantKey {
         variant_key(&self.chr, self.pos, &self.ref_allele, &self.alt_allele)
     }
-}
 
-type ClinVarMap = HashMap<VariantKey, ClinVarRecord>;
+    fn dna_change(&self) -> String {
+        if self.alt_allele == REFERENCE_ALLELE {
+            format!("{}, as in the reference genome", self.ref_allele)
+        } else {
+            format!("{} -> {}", self.ref_allele, self.alt_allele)
+        }
+    }
+}
 
 /// The germline classification terms present in one CLNSIG value
 ///
@@ -211,6 +220,7 @@ struct ClinSigTerms {
     conflicting: bool,
     likely_benign: bool,
     benign: bool,
+    risk_or_drug: bool,
 }
 
 impl ClinSigTerms {
@@ -227,6 +237,8 @@ impl ClinSigTerms {
                 | "Conflicting_interpretations_of_pathogenicity" => terms.conflicting = true,
                 "Likely_benign" => terms.likely_benign = true,
                 "Benign" => terms.benign = true,
+                "risk_factor" | "Established_risk_allele" | "Likely_risk_allele" | "association" | "protective"
+                | "drug_response" => terms.risk_or_drug = true,
                 _ => {}
             }
         }
@@ -255,6 +267,8 @@ impl ClinSigTerms {
             Classification::Benign
         } else if self.likely_benign {
             Classification::LikelyBenign
+        } else if self.risk_or_drug {
+            Classification::RiskOrDrug
         } else {
             Classification::Other
         }
@@ -275,7 +289,9 @@ enum Classification {
     Benign,
     /// Likely_benign terms only
     LikelyBenign,
-    /// No germline classification term (drug_response, risk_factor, not_provided, ...)
+    /// An effect on a risk or a drug response, and none of the terms above
+    RiskOrDrug,
+    /// Only terms that are not reported (not_provided, Affects, ...)
     Other,
 }
 
@@ -287,6 +303,7 @@ impl Classification {
             Classification::Uncertain => "vus",
             Classification::Conflicting => "conflicting",
             Classification::Benign | Classification::LikelyBenign => "benign",
+            Classification::RiskOrDrug => "risk_or_drug_response",
             Classification::Other => "other",
         }
     }
@@ -294,7 +311,7 @@ impl Classification {
     /// Whether the command-line flags ask for records of this class
     fn is_included(self, include_vus: bool, include_benign: bool) -> bool {
         match self {
-            Classification::Pathogenic | Classification::LikelyPathogenic => true,
+            Classification::Pathogenic | Classification::LikelyPathogenic | Classification::RiskOrDrug => true,
             Classification::Uncertain | Classification::Conflicting => include_vus,
             Classification::Benign | Classification::LikelyBenign => include_benign,
             Classification::Other => false,
@@ -302,12 +319,8 @@ impl Classification {
     }
 }
 
-/// Parse a single line from the ClinVar VCF
-fn parse_clinvar_line(line: &str, include_vus: bool, include_benign: bool) -> Option<Vec<ClinVarRecord>> {
-    if line.starts_with('#') || line.trim().is_empty() {
-        return None;
-    }
-
+/// Parse a line of the ClinVar VCF, unless its class was not asked for
+fn parse_clinvar_line(line: &str, include_vus: bool, include_benign: bool) -> Option<ClinVarRecord> {
     let mut fields = line.split('\t');
     let chr = normalize_chromosome(fields.next()?);
     let pos = fields.next()?.parse::<u32>().ok()?;
@@ -320,8 +333,18 @@ fn parse_clinvar_line(line: &str, include_vus: bool, include_benign: bool) -> Op
 
     // Filter variants based on clinical significance and command-line flags
     let clnsig = info_map.get("CLNSIG")?;
-    let classification = ClinSigTerms::parse(clnsig).classify();
+    let terms = ClinSigTerms::parse(clnsig);
+    let mut classification = terms.classify();
     if !classification.is_included(include_vus, include_benign) {
+        if !terms.risk_or_drug {
+            return None;
+        }
+        // Such as "Benign|drug_response" without --include-benign
+        classification = Classification::RiskOrDrug;
+    }
+    // ClinVar also has changes without an ALT allele that it could not write as one, such as
+    // repeat expansions. They must not make everyone's reference sequence pathogenic.
+    if alt_allele == REFERENCE_ALLELE && (classification != Classification::RiskOrDrug || ref_allele.len() > 1) {
         return None;
     }
 
@@ -330,26 +353,21 @@ fn parse_clinvar_line(line: &str, include_vus: bool, include_benign: bool) -> Op
     });
     let frequency = |key: &str| info_map.get(key).and_then(|s| s.parse::<f64>().ok());
 
-    Some(
-        alt_allele
-            .split(',')
-            .map(|alt| ClinVarRecord {
-                chr: chr.clone(),
-                pos,
-                ref_allele: ref_allele.to_string(),
-                alt_allele: alt.to_string(),
-                clnsig: clnsig.to_string(),
-                genes: genes.clone(),
-                allele_id: info_map.get("ALLELEID").and_then(|a| a.parse::<i32>().ok()),
-                clnrevstat: info_map.get("CLNREVSTAT").map(|s| s.to_string()),
-                clndn: info_map.get("CLNDN").map(|s| s.to_string()),
-                af_esp: frequency("AF_ESP"),
-                af_exac: frequency("AF_EXAC"),
-                af_tgp: frequency("AF_TGP"),
-                classification,
-            })
-            .collect(),
-    )
+    Some(ClinVarRecord {
+        chr,
+        pos,
+        ref_allele: ref_allele.to_string(),
+        alt_allele: alt_allele.to_string(),
+        clnsig: clnsig.to_string(),
+        genes,
+        allele_id: info_map.get("ALLELEID").and_then(|a| a.parse::<i32>().ok()),
+        clnrevstat: info_map.get("CLNREVSTAT").map(|s| s.to_string()),
+        clndn: info_map.get("CLNDN").map(|s| s.to_string()),
+        af_esp: frequency("AF_ESP"),
+        af_exac: frequency("AF_EXAC"),
+        af_tgp: frequency("AF_TGP"),
+        classification,
+    })
 }
 
 /// Opens a text file for reading, decompressing it if its content is gzipped
@@ -385,35 +403,70 @@ fn is_bgzf(path: &Path) -> std::io::Result<bool> {
     Ok(start.starts_with(&BGZF_END[..4]) && start.ends_with(b"BC"))
 }
 
-/// Parse the ClinVar VCF in parallel. Returns its records and its release date.
-fn parse_clinvar_vcf_gz(
-    path_gz: &Path,
+/// What the ClinVar VCF says about the input
+struct ClinVarMatches {
+    /// The records of the requested classes whose allele the sample carries
+    records: HashMap<VariantKey, ClinVarRecord>,
+    release: String,
+    /// The number of input positions with the reference base that ClinVar has there
+    same_base: usize,
+    /// The number of input positions with another reference base than ClinVar has there
+    other_base: usize,
+}
+
+/// Read the ClinVar VCF, which is sorted, and keep only what concerns the input
+fn match_clinvar(
+    path: &Path,
+    variants: &[InputVariant],
     include_vus: bool,
     include_benign: bool,
     log_file: &mut File,
-) -> Result<(ClinVarMap, String), Box<dyn Error>> {
-    say!(log_file, "[STEP] Parsing ClinVar VCF: {}", path_gz.display());
+) -> Result<ClinVarMatches, Box<dyn Error>> {
+    say!(log_file, "[STEP] Matching input variants to the ClinVar VCF: {}", path.display());
+    let carried: HashSet<&VariantKey> = variants.iter().flat_map(|v| &v.carried).map(|(_, key)| key).collect();
+    let input_bases: HashMap<(&str, u32), u8> =
+        variants.iter().map(|v| ((v.chr.as_str(), v.pos), v.ref_base)).collect();
 
-    let mut file_date = "unknown".to_string();
-    let mut lines = Vec::new();
-    for line in open_text(path_gz)?.lines() {
+    let mut found =
+        ClinVarMatches { records: HashMap::new(), release: "unknown".to_string(), same_base: 0, other_base: 0 };
+    let mut total = 0;
+    let mut last_position = (String::new(), 0);
+    for line in open_text(path)?.lines() {
         let line = line?;
         if let Some(date) = line.strip_prefix("##fileDate=") {
-            file_date = date.trim().to_string();
-        } else if !line.starts_with('#') {
-            lines.push(line);
+            found.release = date.trim().to_string();
         }
+        let mut fields = line.split('\t');
+        let (Some(chr), Some(Ok(pos)), Some(_id), Some(ref_allele), Some(alt_allele)) =
+            (fields.next(), fields.next().map(str::parse::<u32>), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        total += 1;
+        let position = (normalize_chromosome(chr), pos);
+        if position != last_position {
+            match (input_bases.get(&(position.0.as_str(), pos)), ref_allele.as_bytes().first()) {
+                (Some(base), Some(clinvar_base)) if base == clinvar_base => found.same_base += 1,
+                (Some(b'A' | b'C' | b'G' | b'T'), Some(b'A' | b'C' | b'G' | b'T')) => found.other_base += 1,
+                _ => {}
+            }
+        }
+        let key = variant_key(&position.0, pos, ref_allele, alt_allele);
+        if carried.contains(&key) {
+            if let Some(record) = parse_clinvar_line(&line, include_vus, include_benign) {
+                found.records.insert(key, record);
+            }
+        }
+        last_position = position;
     }
 
-    let map: ClinVarMap = lines
-        .par_iter()
-        .filter_map(|line| parse_clinvar_line(line, include_vus, include_benign))
-        .flatten_iter()
-        .map(|r| (r.key(), r))
-        .collect();
-
-    say!(log_file, "  -> ClinVar release {file_date}: {} records, {} of the requested classes", lines.len(), map.len());
-    Ok((map, file_date))
+    say!(
+        log_file,
+        "  -> ClinVar release {}: {total} records, {} of the requested classes for alleles of the sample",
+        found.release,
+        found.records.len()
+    );
+    Ok(found)
 }
 
 /// A specialized type for user input variants
@@ -423,7 +476,8 @@ struct InputVariant {
     pos: u32,
     /// The first base of REF as written in the record
     ref_base: u8,
-    /// The ALT alleles in the genotype, by the 1-based VCF allele index that it refers to them with
+    /// The alleles in the genotype, by the VCF allele index that it refers to them with.
+    /// A single reference base (index 0) is one too: ClinVar has variants that the reference genome has.
     carried: Vec<(usize, VariantKey)>,
     genotype: String,
     /// The filters that this call failed, from FILTER and the sample's FT
@@ -471,12 +525,16 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
         .filter(|filter| !matches!(*filter, "" | "." | "PASS"))
         .collect();
 
-    let mut indices: Vec<usize> = parse_gt(&genotype).into_iter().flatten().filter(|&index| index > 0).collect();
+    let first_index = if ref_allele.len() == 1 { 0 } else { 1 };
+    let mut indices: Vec<usize> = parse_gt(&genotype).into_iter().flatten().filter(|&index| index >= first_index).collect();
     indices.sort_unstable();
     indices.dedup();
     let carried = indices
         .into_iter()
-        .filter_map(|index| Some((index, variant_key(&chr, pos, ref_allele, alts.get(index - 1)?))))
+        .filter_map(|index| {
+            let allele = if index == 0 { REFERENCE_ALLELE } else { alts.get(index - 1)? };
+            Some((index, variant_key(&chr, pos, ref_allele, allele)))
+        })
         .collect();
 
     Some(InputVariant {
@@ -565,24 +623,6 @@ fn check_contigs(contigs: &[(String, u32)], build: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Of the input records at the position of a ClinVar record, how many have
-/// ClinVar's reference base there and how many have another base
-fn reference_agreement(variants: &[InputVariant], clinvar_map: &ClinVarMap) -> (usize, usize) {
-    let bases: HashMap<(&str, u32), u8> = clinvar_map
-        .values()
-        .filter_map(|r| Some(((r.chr.as_str(), r.pos), r.ref_allele.bytes().next()?)))
-        .collect();
-    let (mut same, mut different) = (0, 0);
-    for variant in variants {
-        match bases.get(&(variant.chr.as_str(), variant.pos)).copied() {
-            Some(base) if base == variant.ref_base => same += 1,
-            Some(b'A' | b'C' | b'G' | b'T') if variant.ref_base != b'N' => different += 1,
-            _ => {}
-        }
-    }
-    (same, different)
-}
-
 /// Parse the user input VCF (can be gzipped or uncompressed)
 ///
 /// Fails when nothing in it can be evaluated, because an empty report would
@@ -600,7 +640,8 @@ fn parse_input_vcf(
 
     let mut contigs = Vec::new();
     let mut samples: Vec<String> = Vec::new();
-    let mut lines = Vec::new();
+    let mut variants: Vec<InputVariant> = Vec::new();
+    let mut line_count = 0;
     for line in open_text(path)?.lines() {
         let line = line?;
         if let Some(attributes) = line.strip_prefix("##contig=<") {
@@ -608,7 +649,8 @@ fn parse_input_vcf(
         } else if line.starts_with("#CHROM") {
             samples = line.split('\t').skip(9).map(str::to_string).collect();
         } else if !line.starts_with('#') && !line.trim().is_empty() {
-            lines.push(line);
+            line_count += 1;
+            variants.extend(parse_input_line(&line));
         }
     }
     check_contigs(&contigs, build)?;
@@ -616,13 +658,12 @@ fn parse_input_vcf(
         warnings.push(format!("The input file has {} samples. Only the first, {}, is reported.", samples.len(), samples[0]));
     }
 
-    let mut variants: Vec<InputVariant> = lines.par_iter().filter_map(|line| parse_input_line(line)).collect();
-    say!(log_file, "  -> Parsed {} variants from {} lines of user input.", variants.len(), lines.len());
+    say!(log_file, "  -> Parsed {} variants from {line_count} lines of user input.", variants.len());
     if variants.is_empty() {
         return Err(format!("No variant records could be read from {}. Is it a VCF file?", path.display()).into());
     }
-    if variants.len() < lines.len() {
-        warnings.push(format!("{} input lines are not valid VCF records and were skipped.", lines.len() - variants.len()));
+    if variants.len() < line_count {
+        warnings.push(format!("{} input lines are not valid VCF records and were skipped.", line_count - variants.len()));
     }
 
     if contigs.iter().any(|(name, length)| name == "MT" && *length == HG19_CHRM_LENGTH) {
@@ -676,7 +717,7 @@ const ANNOTATION_COLUMNS: [(&str, &str); 10] = [
 /// Values of `ANNOTATION_COLUMNS`, empty where ClinVar has none
 type Annotation = [String; ANNOTATION_COLUMNS.len()];
 
-/// Parse the ClinVar pathogenic summary TSV for deeper annotation
+/// Parse the ClinVar pathogenic summary TSV for deeper annotation of the `wanted` variants
 ///
 /// The table has one row for each variant and condition. A variant's rows are
 /// merged: each column lists its distinct values, separated by "; ". Two columns
@@ -684,6 +725,7 @@ type Annotation = [String; ANNOTATION_COLUMNS.len()];
 fn parse_clinvar_tsv(
     tsv_path: &Path,
     build: &str,
+    wanted: &HashMap<VariantKey, ClinVarRecord>,
     log_file: &mut File,
 ) -> Result<HashMap<VariantKey, Annotation>, Box<dyn Error>> {
     say!(log_file, "[STEP] Parsing ClinVar summary TSV: {}", tsv_path.display());
@@ -716,6 +758,9 @@ fn parse_clinvar_tsv(
         // Rows without a position in this build have no key to be found by.
         let Ok(pos) = row[pos_column].parse::<u32>() else { continue };
         let key = variant_key(&normalize_chromosome(&row[chr_column]), pos, &row[ref_column], &row[alt_column]);
+        if !wanted.contains_key(&key) {
+            continue;
+        }
         for (merged, &(index, is_list)) in map.entry(key).or_default().iter_mut().zip(&annotation_columns) {
             if is_list {
                 row[index].split(';').for_each(|value| add_distinct(merged, value.trim()));
@@ -725,7 +770,7 @@ fn parse_clinvar_tsv(
         }
     }
 
-    say!(log_file, "  -> Parsed {row_count} rows from summary TSV for {} variants.", map.len());
+    say!(log_file, "  -> Parsed {row_count} rows from summary TSV, which has {} of the matched variants.", map.len());
     Ok(map)
 }
 
@@ -832,7 +877,7 @@ struct FinalRecord {
     clinvar: ClinVarRecord,
     annotation: Annotation,
     genotype: String,
-    /// 1-based VCF allele index of the variant in the input record, which `genotype` refers to
+    /// VCF allele index of the variant in the input record, which `genotype` refers to
     allele_index: usize,
     failed_filters: Option<String>,
     frequencies: PopulationFrequencies,
@@ -862,7 +907,7 @@ fn get_chromosome_order(chr: &str) -> usize {
     }
 }
 
-/// Zygosity of one ALT allele in a sample's GT call
+/// Zygosity of one allele in a sample's GT call
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Zygosity {
     Homozygous,
@@ -876,7 +921,7 @@ enum Zygosity {
 }
 
 impl Zygosity {
-    /// Count the copies of `allele_index` (the 1-based VCF allele index) in the
+    /// Count the copies of `allele_index` (the VCF allele index) in the
     /// call against the call's ploidy. A call with a missing allele ("1/.")
     /// cannot say whether the other copy carries the variant, so it is Unknown.
     /// Many callers write diploid calls on Y and the mitochondrion, which do not
@@ -1015,9 +1060,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("{onekg_url} does not have {build} positions, so its frequencies are of other variants.").into());
     }
 
-    let (clinvar_map, clinvar_date) =
-        parse_clinvar_vcf_gz(&clinvar_vcf_path, args.include_vus, args.include_benign, &mut log_file)?;
-    if let Ok(date) = NaiveDate::parse_from_str(&clinvar_date, "%Y-%m-%d") {
+    let clinvar =
+        match_clinvar(&clinvar_vcf_path, &input_variants, args.include_vus, args.include_benign, &mut log_file)?;
+    if let Ok(date) = NaiveDate::parse_from_str(&clinvar.release, "%Y-%m-%d") {
         let age = (now.date_naive() - date).num_days();
         if age > 90 {
             warnings.push(format!(
@@ -1027,7 +1072,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let (same_base, other_base) = reference_agreement(&input_variants, &clinvar_map);
+    let (same_base, other_base) = (clinvar.same_base, clinvar.other_base);
     say!(log_file, "  -> Reference bases agree at {same_base} of {} positions shared with ClinVar", same_base + other_base);
     if other_base >= 5 && other_base * 4 > same_base {
         return Err(format!(
@@ -1037,17 +1082,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let tsv_map = parse_clinvar_tsv(&tsv_path, &build, &mut log_file)?;
+    let tsv_map = parse_clinvar_tsv(&tsv_path, &build, &clinvar.records, &mut log_file)?;
 
-    say!(log_file, "[STEP] Matching user variants to ClinVar...");
     let mut final_records: Vec<FinalRecord> = input_variants
         .par_iter()
         .flat_map_iter(|iv| {
             let mut found = Vec::new();
             for (allele_index, key) in &iv.carried {
-                if let Some(clinvar) = clinvar_map.get(key) {
+                if let Some(record) = clinvar.records.get(key) {
                     found.push(FinalRecord {
-                        clinvar: clinvar.clone(),
+                        clinvar: record.clone(),
                         annotation: tsv_map.get(key).cloned().unwrap_or_default(),
                         genotype: iv.genotype.clone(),
                         allele_index: *allele_index,
@@ -1089,10 +1133,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .replace(".vcf", "") // Remove any additional .vcf if present in the stem
         .replace(".gz", ""); // Remove any additional .gz if present in the stem
     let analysis_type = match (args.include_vus, args.include_benign) {
-        (false, false) => "pathogenic_only",
-        (true, false) => "pathogenic_vus",
-        (false, true) => "pathogenic_benign",
-        (true, true) => "pathogenic_vus_benign",
+        (false, false) => "standard",
+        (true, false) => "vus",
+        (false, true) => "benign",
+        (true, true) => "vus_benign",
     };
     let base_name = format!("{input_filename}_{analysis_type}_{}", now.format("%Y%m%d_%H%M%S"));
 
@@ -1102,7 +1146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         records: &final_records,
         args: &args,
         build: &build,
-        clinvar_date: &clinvar_date,
+        clinvar_date: &clinvar.release,
         warnings: &warnings,
         total_variants: input_variants.len(),
         uncalled_records,
@@ -1269,14 +1313,27 @@ fn write_statistics(report: &Report, out_path: &Path) -> Result<(), Box<dyn Erro
 }
 
 /// The variant sections of the markdown report: classification, anchor and title
-const SECTIONS: [(Classification, &str, &str); 6] = [
+const SECTIONS: [(Classification, &str, &str); 7] = [
     (Classification::Pathogenic, "pathogenic-variants", "Pathogenic Variants"),
     (Classification::LikelyPathogenic, "likely-pathogenic-variants", "Likely Pathogenic Variants"),
+    (Classification::RiskOrDrug, "risk-factors-and-drug-response", RISK_OR_DRUG_TITLE),
     (Classification::Uncertain, "uncertain-significance-variants", "Variants of Uncertain Significance"),
     (Classification::Conflicting, "conflicting-variants", "Variants with Conflicting Interpretations"),
     (Classification::Benign, "benign-variants", "Benign Variants"),
     (Classification::LikelyBenign, "likely-benign-variants", "Likely Benign Variants"),
 ];
+
+const RISK_OR_DRUG_TITLE: &str = "Risk Factors and Drug Response";
+
+/// What ClinVar's classes in that section mean
+const RISK_OR_DRUG_CLASSES: &str = "\
+- **Drug response:** the variant affects how a person responds to a drug.
+- **Risk factor**, **likely risk allele** and **established risk allele:** the variant raises the risk of a condition, but does not cause it by itself.
+- **Association:** studies that compared many people linked the variant to a condition or trait.
+- **Protective:** the variant lowers the risk of a condition.
+
+Variants that ClinVar also classifies as pathogenic or likely pathogenic are in those sections instead.
+";
 
 /// Generate markdown report of found variants with dynamic sections based on analysis settings
 fn generate_markdown_report(report: &Report, out_path: &Path) -> Result<(), Box<dyn Error>> {
@@ -1295,7 +1352,7 @@ fn generate_markdown_report(report: &Report, out_path: &Path) -> Result<(), Box<
     writeln!(md_file, "**Date / Time Generated:** {}", report.time.format("%B %d, %Y @ %H:%M:%S UTC"))?;
 
     // What was looked for, whether or not anything was found
-    let mut variant_types = vec!["Pathogenic", "Likely Pathogenic"];
+    let mut variant_types = vec!["Pathogenic", "Likely Pathogenic", RISK_OR_DRUG_TITLE];
     if args.include_vus {
         variant_types.extend(["Uncertain Significance", "Conflicting Interpretations"]);
     }
@@ -1381,6 +1438,7 @@ fn write_summary_section(md_file: &mut File, report: &Report) -> Result<(), Box<
     for (label, class) in [
         ("Pathogenic", Classification::Pathogenic),
         ("Likely Pathogenic", Classification::LikelyPathogenic),
+        ("Risk Factor or Drug Response", Classification::RiskOrDrug),
         ("Conflicting", Classification::Conflicting),
         ("Uncertain Significance", Classification::Uncertain),
         ("Likely Benign", Classification::LikelyBenign),
@@ -1394,7 +1452,7 @@ fn write_summary_section(md_file: &mut File, report: &Report) -> Result<(), Box<
     }
     writeln!(md_file, "| **Total Variants Reported** | **{}** |", report.records.len())?;
     writeln!(md_file)?;
-    writeln!(md_file, "> **A variant that is not listed here has not been ruled out.** Only the calls in the input file were compared, and only with ClinVar records of exactly the same change. Positions that the input file leaves out, large deletions and duplications, repeat expansions, and positions where the reference genome itself has the disease-associated base are not detected. Records that ClinVar describes only as a risk factor, a drug response or an association are not reported.")?;
+    writeln!(md_file, "> **A variant that is not listed here has not been ruled out.** Only the calls in the input file were compared, and only with ClinVar records of exactly the same change. Positions that the input file leaves out, large deletions and duplications, and repeat expansions are not detected. Where the reference genome itself has the variant, as GRCh37 has factor V Leiden, only risk factors and drug responses are reported, and only if the input file has a call there: a file that lists just the differences from the reference leaves the position out when both copies have the variant. Records with none of the classes in this table, such as ClinVar's \"other\" and \"not provided\", are not reported.")?;
     writeln!(md_file)?;
     writeln!(md_file, "---")?;
 
@@ -1425,6 +1483,9 @@ fn write_variant_section(
     writeln!(md_file, "<a id=\"{section_id}\"></a>")?;
     writeln!(md_file, "## {section_title}")?;
     writeln!(md_file)?;
+    if section_title == RISK_OR_DRUG_TITLE {
+        writeln!(md_file, "{RISK_OR_DRUG_CLASSES}")?;
+    }
 
     writeln!(md_file, "### Summary Table")?;
     writeln!(md_file)?;
@@ -1437,13 +1498,12 @@ fn write_variant_section(
         let failed = if record.failed_filters.is_some() { " (failed quality filters)" } else { "" };
         writeln!(
             md_file,
-            "| [{}](#variant-{section_id}-{}) | Chr {}:{} | {} -> {} | {} | {genotype}, {}{failed} | {} | {} |",
+            "| [{}](#variant-{section_id}-{}) | Chr {}:{} | {} | {} | {genotype}, {}{failed} | {} | {} |",
             gene_names(record),
             i + 1,
             clinvar.chr,
             clinvar.pos,
-            clinvar.ref_allele,
-            clinvar.alt_allele,
+            clinvar.dna_change(),
             clinvar.clndn.as_deref().map_or("Not specified".to_string(), readable),
             record.zygosity().label(),
             readable(&clinvar.clnsig),
@@ -1479,11 +1539,15 @@ fn write_variant_details(md_file: &mut File, record: &FinalRecord) -> Result<(),
     writeln!(md_file)?;
     writeln!(md_file, "**Location:** Chromosome {}, Position {}", clinvar.chr, clinvar.pos)?;
     writeln!(md_file)?;
-    writeln!(
-        md_file,
-        "**DNA Change:** Your DNA has `{}` where the reference genome has `{}`",
-        clinvar.alt_allele, clinvar.ref_allele
-    )?;
+    if clinvar.alt_allele == REFERENCE_ALLELE {
+        writeln!(md_file, "**DNA Change:** Your DNA has `{}`. The reference genome has this variant too.", clinvar.ref_allele)?;
+    } else {
+        writeln!(
+            md_file,
+            "**DNA Change:** Your DNA has `{}` where the reference genome has `{}`",
+            clinvar.alt_allele, clinvar.ref_allele
+        )?;
+    }
     writeln!(md_file)?;
     writeln!(md_file, "**Genotype / Zygosity:** {}, {}", record.genotype, record.zygosity().description())?;
     writeln!(md_file)?;
@@ -1589,9 +1653,9 @@ mod tests {
             "Conflicting_classifications_of_pathogenicity",
             "Conflicting_interpretations_of_pathogenicity",
         ] {
-            let records = parse_clinvar_line(&clinvar_line(spelling), true, false)
+            let record = parse_clinvar_line(&clinvar_line(spelling), true, false)
                 .unwrap_or_else(|| panic!("{spelling} dropped under --include-vus"));
-            assert_eq!(records[0].classification.category(), "conflicting", "{spelling}");
+            assert_eq!(record.classification.category(), "conflicting", "{spelling}");
             assert!(parse_clinvar_line(&clinvar_line(spelling), false, false).is_none(), "{spelling}");
         }
     }
@@ -1599,9 +1663,9 @@ mod tests {
     #[test]
     fn vus_sub_levels_are_uncertain_significance() {
         for clnsig in ["Uncertain_significance", "VUS-high", "VUS-mid", "VUS-low", "Uncertain_significance/VUS-high"] {
-            let records = parse_clinvar_line(&clinvar_line(clnsig), true, false)
+            let record = parse_clinvar_line(&clinvar_line(clnsig), true, false)
                 .unwrap_or_else(|| panic!("{clnsig} dropped under --include-vus"));
-            assert_eq!(records[0].classification.category(), "vus", "{clnsig}");
+            assert_eq!(record.classification.category(), "vus", "{clnsig}");
         }
     }
 
@@ -1610,7 +1674,7 @@ mod tests {
         let terms = ClinSigTerms::parse("Pathogenic/Likely_pathogenic,_low_penetrance|risk_factor");
         assert!(terms.pathogenic && terms.likely_pathogenic);
         assert!(!terms.benign && !terms.likely_benign && !terms.uncertain && !terms.conflicting);
-        assert_eq!(ClinSigTerms::parse("drug_response|other"), ClinSigTerms::default());
+        assert_eq!(ClinSigTerms::parse("not_provided|other"), ClinSigTerms::default());
         assert_eq!(ClinSigTerms::parse("Uncertain_risk_allele"), ClinSigTerms::default());
     }
 
@@ -1624,10 +1688,11 @@ mod tests {
             "Conflicting_classifications_of_pathogenicity|risk_factor",
         ] {
             assert_eq!(ClinSigTerms::parse(clnsig).classify(), Classification::Conflicting, "{clnsig}");
-            assert!(parse_clinvar_line(&clinvar_line(clnsig), false, true).is_none(), "{clnsig} reported without --include-vus");
-            let records = parse_clinvar_line(&clinvar_line(clnsig), true, false)
+            let without_vus = parse_clinvar_line(&clinvar_line(clnsig), false, true).map(|record| record.classification);
+            assert_eq!(without_vus, clnsig.ends_with("risk_factor").then_some(Classification::RiskOrDrug), "{clnsig}");
+            let record = parse_clinvar_line(&clinvar_line(clnsig), true, false)
                 .unwrap_or_else(|| panic!("{clnsig} dropped under --include-vus"));
-            assert_eq!(records[0].classification.category(), "conflicting", "{clnsig}");
+            assert_eq!(record.classification.category(), "conflicting", "{clnsig}");
         }
     }
 
@@ -1640,12 +1705,39 @@ mod tests {
             ("Uncertain_significance/Uncertain_risk_allele", Classification::Uncertain),
             ("Benign/Likely_benign|drug_response", Classification::Benign),
             ("Likely_benign|association", Classification::LikelyBenign),
-            ("drug_response", Classification::Other),
+            ("drug_response", Classification::RiskOrDrug),
+            ("not_provided", Classification::Other),
         ];
         for (clnsig, expected) in cases {
             assert_eq!(ClinSigTerms::parse(clnsig).classify(), expected, "{clnsig}");
         }
-        assert!(parse_clinvar_line(&clinvar_line("drug_response"), true, true).is_none());
+        assert!(parse_clinvar_line(&clinvar_line("not_provided"), true, true).is_none());
+    }
+
+    #[test]
+    fn risk_and_drug_terms_are_reported_apart_from_pathogenic() {
+        let class = |clnsig: &str, vus: bool, benign: bool| {
+            parse_clinvar_line(&clinvar_line(clnsig), vus, benign).map(|record| record.classification)
+        };
+        for clnsig in ["drug_response", "risk_factor", "association", "protective", "Likely_risk_allele", "association|other"] {
+            assert_eq!(class(clnsig, false, false), Some(Classification::RiskOrDrug), "{clnsig}");
+        }
+        assert_eq!(Classification::RiskOrDrug.category(), "risk_or_drug_response");
+        assert_eq!(class("Pathogenic|drug_response", false, false), Some(Classification::Pathogenic));
+        // A class that was not asked for does not hide the drug response.
+        assert_eq!(class("Benign|drug_response", false, false), Some(Classification::RiskOrDrug));
+        assert_eq!(class("Benign|drug_response", false, true), Some(Classification::Benign));
+        for clnsig in ["association_not_found", "Uncertain_risk_allele", "other"] {
+            assert_eq!(class(clnsig, true, true), None, "{clnsig}");
+        }
+    }
+
+    #[test]
+    fn a_variant_of_the_reference_genome_is_only_a_risk_or_drug_response() {
+        let record = |r: &str, clnsig: &str| parse_clinvar_line(&format!("1\t1000\t1\t{r}\t.\t.\t.\tCLNSIG={clnsig}"), true, true);
+        assert_eq!(record("T", "drug_response").unwrap().key(), variant_key("1", 1000, "t", REFERENCE_ALLELE));
+        assert!(record("T", "Pathogenic").is_none());
+        assert!(record("GGCGGC", "drug_response").is_none());
     }
 
     fn final_record(pos: u32, gene: &str, classification: Classification) -> FinalRecord {
@@ -1709,6 +1801,7 @@ mod tests {
             (Classification::Conflicting, 4),
             (Classification::Benign, 2),
             (Classification::LikelyBenign, 5),
+            (Classification::RiskOrDrug, 1),
         ];
         let mut records = Vec::new();
         for (class, n) in classes {
@@ -1725,7 +1818,8 @@ mod tests {
             "| Conflicting | 4 |",
             "| Benign | 2 |",
             "| Likely Benign | 5 |",
-            "| **Total Variants Reported** | **17** |",
+            "| Risk Factor or Drug Response | 1 |",
+            "| **Total Variants Reported** | **18** |",
         ] {
             assert!(text.lines().any(|line| line == row), "missing summary row {row:?}");
         }
@@ -1775,11 +1869,11 @@ mod tests {
         let carried = |genotype: &str| {
             parse_input_line(&format!("1\t100\t.\tA\tG,T\t.\tPASS\t.\tGT\t{genotype}")).unwrap().carried
         };
-        assert_eq!(carried("0|2"), vec![allele(2, "T")]);
+        assert_eq!(carried("0|2"), vec![allele(0, REFERENCE_ALLELE), allele(2, "T")]);
         assert_eq!(carried("2/1"), vec![allele(1, "G"), allele(2, "T")]);
         assert_eq!(carried("1/1"), vec![allele(1, "G")]);
         // An index without an ALT allele is a malformed call, not a variant.
-        assert!(carried("0/3").is_empty());
+        assert!(carried("3/3").is_empty());
     }
 
     #[test]
@@ -1811,7 +1905,7 @@ mod tests {
         }
         let hom_ref = parse_input_line("1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/0").unwrap();
         assert!(hom_ref.is_called());
-        assert!(hom_ref.carried.is_empty());
+        assert_eq!(hom_ref.carried, vec![(0, variant_key("1", 100, "A", REFERENCE_ALLELE))]);
     }
 
     #[test]
@@ -1840,7 +1934,7 @@ mod tests {
     #[test]
     fn every_gene_of_a_clinvar_record_is_kept() {
         let line = "1\t1000\t1\tA\tG\t.\t.\tCLNSIG=Pathogenic;GENEINFO=GENE1:1|GENE2:2";
-        assert_eq!(parse_clinvar_line(line, false, false).unwrap()[0].genes.as_deref(), Some("GENE1|GENE2"));
+        assert_eq!(parse_clinvar_line(line, false, false).unwrap().genes.as_deref(), Some("GENE1|GENE2"));
     }
 
     #[test]

@@ -16,11 +16,11 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Runs `pathogenic --build GRCh38` on `input` in a fresh directory
 fn run(test: &str, input: &str, flags: &[&str]) -> (PathBuf, Output) {
-    run_build("GRCh38", test, input, flags)
+    run_build("GRCh38", "1000genomes.vcf.gz", test, input, flags)
 }
 
-/// Runs the program with the same reference data under the names it has for `build`
-fn run_build(build: &str, test: &str, input: &str, flags: &[&str]) -> (PathBuf, Output) {
+/// Runs the program with the same ClinVar data and the 1000 Genomes `fixture` under the names they have for `build`
+fn run_build(build: &str, onekg: &str, test: &str, input: &str, flags: &[&str]) -> (PathBuf, Output) {
     let cached = build.to_uppercase();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = fs::remove_dir_all(&dir);
@@ -37,8 +37,8 @@ fn run_build(build: &str, test: &str, input: &str, flags: &[&str]) -> (PathBuf, 
     xz.write_all(&fs::read(fixture("summary.tsv")).unwrap()).unwrap();
     xz.finish().unwrap();
 
-    fs::copy(fixture("1000genomes.vcf.gz"), data.join(format!("1000GENOMES-phase_3_{cached}.vcf.gz"))).unwrap();
-    fs::copy(fixture("1000genomes.vcf.gz.csi"), data.join(format!("1000GENOMES-phase_3_{cached}_vcf.gz.csi"))).unwrap();
+    fs::copy(fixture(onekg), data.join(format!("1000GENOMES-phase_3_{cached}.vcf.gz"))).unwrap();
+    fs::copy(fixture(&format!("{onekg}.csi")), data.join(format!("1000GENOMES-phase_3_{cached}_vcf.gz.csi"))).unwrap();
     fs::write(dir.join("sample.vcf"), input).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_pathogenic_variant_finder"))
@@ -133,6 +133,7 @@ fn reports_the_carried_pathogenic_variants() {
         "- The local ClinVar release is ",
         "| Pathogenic | 4 |",
         "| Likely Pathogenic | 2 |",
+        "| Risk Factor or Drug Response | 0 |",
         "| Conflicting | Not Analyzed |",
         "| [GENE1](#variant-pathogenic-variants-1) | Chr 1:1000 | A -> G | Condition one, Condition two | 0\\|1, Heterozygous | Pathogenic, risk factor | 30.00% | 0.00% | 0.08% | 5.00% | 25.00% |",
         "| [GENE2A, GENE2B](#variant-likely-pathogenic-variants-1) |",
@@ -147,6 +148,7 @@ fn reports_the_carried_pathogenic_variants() {
     ] {
         assert!(markdown.contains(expected), "missing {expected:?} in\n{markdown}");
     }
+    assert!(!markdown.contains("## Risk Factors and Drug Response"), "{markdown}");
 
     let statistics = report(&dir, "_stats.txt");
     for expected in ["pathogenic: 6", "Unique Genes: 7", "AFR_> 10%: 2", "AFR: 2 variants (33.3%)"] {
@@ -180,11 +182,51 @@ fn an_input_from_another_build_is_refused() {
     assert_refused(run("build_in_bases", &shifted, &["--vus"]), "At 5 of 6 positions shared with ClinVar");
 }
 
+/// GRCh38 has the usual base at factor V Leiden. In GRCh37 the reference genome itself has the variant,
+/// so the REF allele of the input is the one to report.
+#[test]
+fn risk_factors_and_drug_responses_have_their_own_section() {
+    let leiden = |build: &str, test: &str, record: &str| {
+        let onekg = if build == "GRCh37" { "1000genomes_GRCh37.vcf.gz" } else { "1000genomes.vcf.gz" };
+        let input = format!(
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tFIRST\n\
+             1\t7500\t.\tG\tA\t.\tPASS\t.\tGT\t1/1\n1\t{record}\n"
+        );
+        let (dir, output) = run_build(build, onekg, test, &input, &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let columns = ["Position", "Alternate Allele", "Clinical Significance", "Is Alt Pathogenic", "Significance Category", "Gene", "Zygosity", "Review Stars"];
+        let rows: Vec<Vec<String>> =
+            csv_rows(&dir).iter().map(|row| columns.iter().map(|column| row[*column].clone()).collect()).collect();
+        assert_eq!(rows[0], ["7500", "A", "drug_response", "false", "risk_or_drug_response", "GENE10", "Homozygous", "1"]);
+        let markdown = report(&dir, "_report.md");
+        assert!(markdown.contains("| Pathogenic | 0 |\n| Likely Pathogenic | 0 |"), "{markdown}");
+        assert!(markdown.contains("\n## Risk Factors and Drug Response\n\n- **Drug response:** "), "{markdown}");
+        assert!(!markdown.contains("## Pathogenic Variants"), "{markdown}");
+        (rows, markdown)
+    };
+
+    let (rows, markdown) = leiden("GRCh38", "leiden_38", "169549811\t.\tC\tT\t.\tPASS\t.\tGT\t0/1");
+    assert_eq!(rows[1..], [["169549811", "T", "drug_response", "false", "risk_or_drug_response", "F5", "Heterozygous", "3"]]);
+    assert!(markdown.contains(
+        "| [F5](#variant-risk-factors-and-drug-response-2) | Chr 1:169549811 | C -> T | Thrombophilia due to factor V Leiden | 0/1, Heterozygous | drug response |"
+    ), "{markdown}");
+    assert!(markdown.contains("> **Review Status:** reviewed by expert panel (3 of 4 stars)"), "{markdown}");
+
+    let (rows, markdown) = leiden("GRCh37", "leiden_37", "169519049\t.\tT\tC\t.\tPASS\t.\tGT\t0/1");
+    assert_eq!(rows[1..], [["169519049", ".", "drug_response", "false", "risk_or_drug_response", "F5", "Heterozygous", "3"]]);
+    assert!(markdown.contains("| Chr 1:169519049 | T, as in the reference genome |"), "{markdown}");
+    assert!(markdown.contains("Your DNA has `T`. The reference genome has this variant too."), "{markdown}");
+
+    // Two copies of the usual base
+    let (rows, _) = leiden("GRCh37", "no_leiden_37", "169519049\t.\tT\tC\t.\tPASS\t.\tGT\t1/1");
+    assert_eq!(rows.len(), 1);
+}
+
 /// Ensembl's GRCh37 folder has a file with GRCh38 positions, which earlier versions downloaded
 #[test]
 fn cached_frequencies_of_another_build_are_not_used() {
     let hg19 = sample().replace("length=248956422", "length=249250621");
-    let (dir, output) = run_build("GRCh37", "frequencies_build", &hg19, &[]);
+    let (dir, output) = run_build("GRCh37", "1000genomes.vcf.gz", "frequencies_build", &hg19, &[]);
     assert!(!output.status.success(), "it did not try to download the right file");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("1000GENOMES-phase_3_GRCH37.vcf.gz does not have GRCH37 positions"), "{stdout}");
