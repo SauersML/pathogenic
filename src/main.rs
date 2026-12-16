@@ -6,6 +6,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use noodles::core::region::Region;
@@ -405,32 +406,25 @@ fn is_bgzf(path: &Path) -> std::io::Result<bool> {
 
 /// What the ClinVar VCF says about the input
 struct ClinVarMatches {
-    /// The records of the requested classes whose allele the sample carries
-    records: HashMap<VariantKey, ClinVarRecord>,
     release: String,
-    /// The number of input positions with the reference base that ClinVar has there
-    same_base: usize,
-    /// The number of input positions with another reference base than ClinVar has there
-    other_base: usize,
+    /// The records of the requested classes for alleles that the sample carries
+    records: HashMap<VariantKey, ClinVarRecord>,
+    /// ClinVar's reference base at the input's positions
+    reference_bases: HashMap<(String, u32), u8>,
 }
 
-/// Read the ClinVar VCF, which is sorted, and keep only what concerns the input
+/// Read the ClinVar VCF and keep only what the input has too, by the fingerprints in `seen`
 fn match_clinvar(
     path: &Path,
-    variants: &[InputVariant],
+    seen: &HashSet<u64>,
     include_vus: bool,
     include_benign: bool,
     log_file: &mut File,
 ) -> Result<ClinVarMatches, Box<dyn Error>> {
     say!(log_file, "[STEP] Matching input variants to the ClinVar VCF: {}", path.display());
-    let carried: HashSet<&VariantKey> = variants.iter().flat_map(|v| &v.carried).map(|(_, key)| key).collect();
-    let input_bases: HashMap<(&str, u32), u8> =
-        variants.iter().map(|v| ((v.chr.as_str(), v.pos), v.ref_base)).collect();
-
     let mut found =
-        ClinVarMatches { records: HashMap::new(), release: "unknown".to_string(), same_base: 0, other_base: 0 };
+        ClinVarMatches { release: "unknown".to_string(), records: HashMap::new(), reference_bases: HashMap::new() };
     let mut total = 0;
-    let mut last_position = (String::new(), 0);
     for line in open_text(path)?.lines() {
         let line = line?;
         if let Some(date) = line.strip_prefix("##fileDate=") {
@@ -444,20 +438,15 @@ fn match_clinvar(
         };
         total += 1;
         let position = (normalize_chromosome(chr), pos);
-        if position != last_position {
-            match (input_bases.get(&(position.0.as_str(), pos)), ref_allele.as_bytes().first()) {
-                (Some(base), Some(clinvar_base)) if base == clinvar_base => found.same_base += 1,
-                (Some(b'A' | b'C' | b'G' | b'T'), Some(b'A' | b'C' | b'G' | b'T')) => found.other_base += 1,
-                _ => {}
-            }
-        }
         let key = variant_key(&position.0, pos, ref_allele, alt_allele);
-        if carried.contains(&key) {
+        if seen.contains(&fingerprint(&key)) {
             if let Some(record) = parse_clinvar_line(&line, include_vus, include_benign) {
                 found.records.insert(key, record);
             }
         }
-        last_position = position;
+        if seen.contains(&fingerprint(&position)) {
+            found.reference_bases.extend(ref_allele.bytes().next().map(|base| (position, base)));
+        }
     }
 
     say!(
@@ -623,81 +612,121 @@ fn check_contigs(contigs: &[(String, u32)], build: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse the user input VCF (can be gzipped or uncompressed)
+/// What the first reading of the input VCF finds
+#[derive(Default)]
+struct InputSummary {
+    records: usize,
+    uncalled: usize,
+    /// The input uses hg19's chrM, whose positions differ from the sequence that ClinVar uses
+    skips_mt: bool,
+    /// Fingerprints of the positions and of the alleles that the sample carries. In full, those
+    /// of a whole genome would take gigabytes.
+    seen: HashSet<u64>,
+}
+
+/// A number that stands for a position or a variant. Two of them can have the same number, so
+/// it can only tell what is worth a closer look.
+fn fingerprint(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Read the user input VCF (can be gzipped or uncompressed) and check that it can be evaluated
 ///
 /// Fails when nothing in it can be evaluated, because an empty report would
 /// read as a negative result. Problems that affect part of it go to `warnings`.
-fn parse_input_vcf(
+fn check_input_vcf(
     path: &Path,
     build: &str,
     warnings: &mut Vec<String>,
     log_file: &mut File,
-) -> Result<Vec<InputVariant>, Box<dyn Error>> {
-    say!(log_file, "[STEP] Parsing user input VCF: {}", path.display());
+) -> Result<InputSummary, Box<dyn Error>> {
+    say!(log_file, "[STEP] Checking user input VCF: {}", path.display());
     if is_bgzf(path)? && !has_bgzf_end(path)? {
         warnings.push("The input file has no end-of-file block, so it may be cut off and lack variants.".to_string());
     }
 
     let mut contigs = Vec::new();
     let mut samples: Vec<String> = Vec::new();
-    let mut variants: Vec<InputVariant> = Vec::new();
-    let mut line_count = 0;
+    let mut input = InputSummary::default();
+    let (mut invalid, mut skipped_mt, mut partial) = (0, 0, 0);
+    let mut first_chromosome = None;
+    let mut has_known_chromosome = false;
     for line in open_text(path)?.lines() {
         let line = line?;
         if let Some(attributes) = line.strip_prefix("##contig=<") {
             contigs.extend(parse_contig(attributes));
+            input.skips_mt = contigs.iter().any(|(name, length)| name == "MT" && *length == HG19_CHRM_LENGTH);
         } else if line.starts_with("#CHROM") {
             samples = line.split('\t').skip(9).map(str::to_string).collect();
         } else if !line.starts_with('#') && !line.trim().is_empty() {
-            line_count += 1;
-            variants.extend(parse_input_line(&line));
+            let Some(variant) = parse_input_line(&line) else {
+                invalid += 1;
+                continue;
+            };
+            if input.skips_mt && variant.chr == "MT" {
+                skipped_mt += 1;
+                continue;
+            }
+            input.records += 1;
+            if variant.is_called() {
+                has_known_chromosome |= get_chromosome_order(&variant.chr) < OTHER_CHROMOSOME;
+                partial += usize::from(parse_gt(&variant.genotype).contains(&None));
+            } else {
+                input.uncalled += 1;
+            }
+            input.seen.extend(variant.carried.iter().map(|(_, key)| fingerprint(key)));
+            first_chromosome.get_or_insert_with(|| variant.chr.clone());
+            input.seen.insert(fingerprint(&(variant.chr, variant.pos)));
         }
     }
     check_contigs(&contigs, build)?;
-    if samples.len() > 1 {
-        warnings.push(format!("The input file has {} samples. Only the first, {}, is reported.", samples.len(), samples[0]));
-    }
-
-    say!(log_file, "  -> Parsed {} variants from {line_count} lines of user input.", variants.len());
-    if variants.is_empty() {
-        return Err(format!("No variant records could be read from {}. Is it a VCF file?", path.display()).into());
-    }
-    if variants.len() < line_count {
-        warnings.push(format!("{} input lines are not valid VCF records and were skipped.", line_count - variants.len()));
-    }
-
-    if contigs.iter().any(|(name, length)| name == "MT" && *length == HG19_CHRM_LENGTH) {
-        let before = variants.len();
-        variants.retain(|v| v.chr != "MT");
-        if variants.len() < before {
-            warnings.push(format!(
-                "{} mitochondrial records were skipped: the input uses hg19's chrM, whose positions differ from the sequence that ClinVar uses.",
-                before - variants.len()
-            ));
-        }
-    }
-
-    if !variants.iter().any(InputVariant::is_called) {
+    say!(log_file, "  -> Read {} records.", input.records);
+    let Some(first_chromosome) = first_chromosome else {
+        let reason = if skipped_mt > 0 {
+            "It has only records on hg19's chrM, whose positions differ from the sequence that ClinVar uses."
+        } else {
+            "Is it a VCF file?"
+        };
+        return Err(format!("No variant records could be read from {}. {reason}", path.display()).into());
+    };
+    if input.uncalled == input.records {
         return Err(format!(
             "None of the {} records in {} has a genotype call, so they do not say which variants the sample carries. The input needs a sample column with GT values.",
-            variants.len(),
+            input.records,
             path.display()
         )
         .into());
     }
-    if !variants.iter().any(|v| v.is_called() && get_chromosome_order(&v.chr) < OTHER_CHROMOSOME) {
+    if !has_known_chromosome {
         return Err(format!(
-            "No record with a genotype call is on a chromosome named 1-22, X, Y or MT (with or without \"chr\"); the first is on {:?}.",
-            variants[0].chr
+            "No record with a genotype call is on a chromosome named 1-22, X, Y or MT (with or without \"chr\"); the first is on {first_chromosome:?}."
         )
         .into());
     }
 
-    let partial = variants.iter().filter(|v| v.is_called() && parse_gt(&v.genotype).contains(&None)).count();
+    if samples.len() > 1 {
+        warnings.push(format!("The input file has {} samples. Only the first, {}, is reported.", samples.len(), samples[0]));
+    }
+    if invalid > 0 {
+        warnings.push(format!("{invalid} input lines are not valid VCF records and were skipped."));
+    }
+    if skipped_mt > 0 {
+        warnings.push(format!(
+            "{skipped_mt} mitochondrial records were skipped: the input uses hg19's chrM, whose positions differ from the sequence that ClinVar uses."
+        ));
+    }
+    if input.uncalled > 0 {
+        warnings.push(format!(
+            "{} of {} input records have no genotype call and are not evaluated.",
+            input.uncalled, input.records
+        ));
+    }
     if partial > 0 {
         warnings.push(format!("{partial} records have a partial genotype call such as 0/. or 1/.; the missing copy could not be evaluated."));
     }
-    Ok(variants)
+    Ok(input)
 }
 
 /// The annotation columns: their names in the ClinVar summary TSV and in the CSV report
@@ -725,7 +754,7 @@ type Annotation = [String; ANNOTATION_COLUMNS.len()];
 fn parse_clinvar_tsv(
     tsv_path: &Path,
     build: &str,
-    wanted: &HashMap<VariantKey, ClinVarRecord>,
+    wanted: &HashSet<VariantKey>,
     log_file: &mut File,
 ) -> Result<HashMap<VariantKey, Annotation>, Box<dyn Error>> {
     say!(log_file, "[STEP] Parsing ClinVar summary TSV: {}", tsv_path.display());
@@ -758,7 +787,7 @@ fn parse_clinvar_tsv(
         // Rows without a position in this build have no key to be found by.
         let Ok(pos) = row[pos_column].parse::<u32>() else { continue };
         let key = variant_key(&normalize_chromosome(&row[chr_column]), pos, &row[ref_column], &row[alt_column]);
-        if !wanted.contains_key(&key) {
+        if !wanted.contains(&key) {
             continue;
         }
         for (merged, &(index, is_list)) in map.entry(key).or_default().iter_mut().zip(&annotation_columns) {
@@ -1010,15 +1039,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // The input comes first: a problem with it should not wait for the downloads.
     let mut warnings = Vec::new();
-    let input_variants = parse_input_vcf(input_path, &build, &mut warnings, &mut log_file)?;
-    // Records without a call are not evaluated: nothing says the sample carries their ALT alleles.
-    let uncalled_records = input_variants.iter().filter(|iv| !iv.is_called()).count();
-    if uncalled_records > 0 {
-        warnings.push(format!(
-            "{uncalled_records} of {} input records have no genotype call and are not evaluated.",
-            input_variants.len()
-        ));
-    }
+    let input = check_input_vcf(input_path, &build, &mut warnings, &mut log_file)?;
 
     let reports_dir = Path::new("reports");
     fs::create_dir_all(reports_dir)?;
@@ -1061,7 +1082,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let clinvar =
-        match_clinvar(&clinvar_vcf_path, &input_variants, args.include_vus, args.include_benign, &mut log_file)?;
+        match_clinvar(&clinvar_vcf_path, &input.seen, args.include_vus, args.include_benign, &mut log_file)?;
     if let Ok(date) = NaiveDate::parse_from_str(&clinvar.release, "%Y-%m-%d") {
         let age = (now.date_naive() - date).num_days();
         if age > 90 {
@@ -1072,7 +1093,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let (same_base, other_base) = (clinvar.same_base, clinvar.other_base);
+    let mut final_records = Vec::new();
+    let (mut same_base, mut other_base) = (0, 0);
+    for line in open_text(input_path)?.lines() {
+        let Some(variant) = parse_input_line(&line?) else { continue };
+        if input.skips_mt && variant.chr == "MT" {
+            continue;
+        }
+        for (allele_index, key) in variant.carried {
+            if let Some(record) = clinvar.records.get(&key) {
+                final_records.push(FinalRecord {
+                    clinvar: record.clone(),
+                    annotation: Annotation::default(),
+                    genotype: variant.genotype.clone(),
+                    allele_index,
+                    failed_filters: variant.failed_filters.clone(),
+                    frequencies: PopulationFrequencies::default(),
+                });
+            }
+        }
+        match clinvar.reference_bases.get(&(variant.chr, variant.pos)) {
+            Some(base) if *base == variant.ref_base => same_base += 1,
+            Some(b'A' | b'C' | b'G' | b'T') if variant.ref_base != b'N' => other_base += 1,
+            _ => {}
+        }
+    }
+    say!(log_file, "  -> Matched {} variants in ClinVar", final_records.len());
     say!(log_file, "  -> Reference bases agree at {same_base} of {} positions shared with ClinVar", same_base + other_base);
     if other_base >= 5 && other_base * 4 > same_base {
         return Err(format!(
@@ -1082,34 +1128,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let tsv_map = parse_clinvar_tsv(&tsv_path, &build, &clinvar.records, &mut log_file)?;
-
-    let mut final_records: Vec<FinalRecord> = input_variants
-        .par_iter()
-        .flat_map_iter(|iv| {
-            let mut found = Vec::new();
-            for (allele_index, key) in &iv.carried {
-                if let Some(record) = clinvar.records.get(key) {
-                    found.push(FinalRecord {
-                        clinvar: record.clone(),
-                        annotation: tsv_map.get(key).cloned().unwrap_or_default(),
-                        genotype: iv.genotype.clone(),
-                        allele_index: *allele_index,
-                        failed_filters: iv.failed_filters.clone(),
-                        frequencies: PopulationFrequencies::default(),
-                    });
-                }
-            }
-            found
-        })
-        .collect();
-    say!(log_file, "  -> Matched {} variants in ClinVar", final_records.len());
-
     let wanted: HashSet<VariantKey> = final_records.iter().map(|r| r.clinvar.key()).collect();
+    let annotations = parse_clinvar_tsv(&tsv_path, &build, &wanted, &mut log_file)?;
     let frequencies =
         load_population_frequencies(&onekg_file_path, &onekg_index_path, &wanted, &mut warnings, &mut log_file)?;
     for record in &mut final_records {
-        record.frequencies = frequencies.get(&record.clinvar.key()).copied().unwrap_or_default();
+        let key = record.clinvar.key();
+        record.annotation = annotations.get(&key).cloned().unwrap_or_default();
+        record.frequencies = frequencies.get(&key).copied().unwrap_or_default();
     }
 
     // Sort final records by chromosome, then by position
@@ -1148,8 +1174,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         build: &build,
         clinvar_date: &clinvar.release,
         warnings: &warnings,
-        total_variants: input_variants.len(),
-        uncalled_records,
+        total_variants: input.records,
+        uncalled_records: input.uncalled,
         command_run: command.join(" "),
         time: now,
     };
