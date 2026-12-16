@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v6
       - run: cargo test --locked
 
-  # The new tests have to fail on the program that main has now.
+  # The changed test has to fail on the program before this change.
   before:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -27,15 +27,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - run: git checkout 991ced817183a5bf9a7857f40739c70882a25759 -- src
-      - run: git diff --stat 991ced817183a5bf9a7857f40739c70882a25759
+      - run: git checkout 3162c92fbf887ab541797877510626212851d8ec -- src
+      - run: git diff --stat 3162c92fbf887ab541797877510626212851d8ec
       - run: cargo test --locked --test cli > before.txt 2>&1 || true
       - run: cat before.txt
       - run: grep "^test .* FAILED$" before.txt | sort > failed.txt; cat failed.txt
       - run: |
-          printf 'test %s ... FAILED\n' \
-            a_variant_inside_a_longer_change_is_named_in_a_warning \
-            letters_with_two_records_each_are_put_together_on_their_copy | diff - failed.txt
+          echo "test a_variant_inside_a_longer_change_is_named_in_a_warning ... FAILED" | diff - failed.txt
 
   compare:
     runs-on: ubuntu-latest

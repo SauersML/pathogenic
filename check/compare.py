@@ -271,7 +271,8 @@ def neighbours(carried, same_length, clinvar, wanted):
               for variant in clinvar if len(variant[2]) == len(variant[3]) > 1 and variant not in carried
               and classes(variant) and all(letter in letters for letter in single_letters(variant))}
     joined = {variant: genotype for variant, (genotype, _) in answers.items()}
-    parts = sum(bool(call[3]) for letter, calls in letters.items() if classes(letter) for call in calls)
+    inside = {letter for variant in same_length if len(found := single_letters(variant)) > 1 for letter in found}
+    parts = sum(bool(classes(letter)) for letter in inside)
     for variant, (_, calls) in answers.items():
         own = set(single_letters(variant))
         parts += any(not set(longer) <= own for call in calls for longer in call[3])

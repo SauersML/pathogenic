@@ -246,22 +246,36 @@ fn records(calls: &[&str]) -> String {
 /// the codon is TCA, which is no stop.
 #[test]
 fn a_variant_inside_a_longer_change_is_named_in_a_warning() {
+    let (mut found, mut wanted) = (Vec::new(), Vec::new());
     for (name, calls, position, expected) in [
         ("letter", &["3700 GG CA 0/1"][..], "3701", Some("1:3701 G -> A (Pathogenic) in GG -> CA.")),
         ("letters", &["3500 CAG TGC 0/1"], "3500", Some("1:3500 CA -> TG (Pathogenic) in CAG -> TGC.")),
         ("also_alone", &["3700 GG CA 0/1", "3701 G A 1/1"], "3701", Some("1:3701 G -> A (Pathogenic) in GG -> CA.")),
-        // One copy has the letter alone.
-        ("one_alone", &["3700 GG CA,GA 1/2"], "3701", None),
+        // One copy has the letter alone, and the genotype counts both.
+        ("one_alone", &["3700 GG CA,GA 1/2"], "3701", Some("1:3701 G -> A (Pathogenic) in GG -> CA.")),
+        // Each copy has the letter in another longer change.
+        (
+            "two_longer",
+            &["3700 GG CA 0|1", "3700 GG TA 1|0"],
+            "3701",
+            Some("1:3701 G -> A (Pathogenic) in GG -> CA and GG -> TA."),
+        ),
+        ("only_alone", &["3700 GG GA,GC 1/2"], "3701", None),
+        // ClinVar has the longer change, and the other copy has one letter of it.
+        ("whole", &["3500 CA TG,TA 1/2"], "3500", None),
         ("alone", &["3701 G A 0/1"], "3701", None),
     ] {
         let (dir, output) = run(&format!("inside_{name}"), &(sample() + &records(calls)), &[]);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(csv_rows(&dir).iter().filter(|row| row["Position"] == position).count(), 1, "{name}");
         let markdown = report(&dir, "_report.md");
-        let warning = "The sample has 1 of ClinVar's changes as part of a longer change.";
-        assert_eq!(markdown.contains(warning), expected.is_some(), "{name}: {markdown}");
-        assert!(expected.is_none_or(|text| markdown.contains(text)), "{name}: {markdown}");
+        let warning = markdown.lines().find(|line| line.contains("as part of a longer change"));
+        let warning = warning.and_then(|line| line.split_once("The sample has "));
+        found.push((name, warning.map(|(_, text)| text.to_string())));
+        let text = "1 of ClinVar's changes as part of a longer change. ClinVar describes each of them alone, and the effect of the longer change can be another one:";
+        wanted.push((name, expected.map(|names| format!("{text} {names}"))));
     }
+    assert_eq!(found, wanted);
 }
 
 /// ClinVar has `CAG -> TGC` at 3600, and one copy of the sample has all three letters. The input has

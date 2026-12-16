@@ -1226,21 +1226,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     let split_letters: HashSet<&VariantKey> = clinvar.split.iter().flat_map(|(letters, _)| letters).collect();
     let mut letter_calls: HashMap<VariantKey, Vec<LetterCall>> = HashMap::new();
     let (mut reported, mut found_as_letters) = (HashSet::new(), Vec::new());
+    let describe = |record: &ClinVarRecord| {
+        format!("{}:{} {} ({})", record.chr, record.pos, record.dna_change(), record.clnsig)
+    };
+    // ClinVar's changes that the sample has as part of longer ones, and those longer ones
+    let mut parts: BTreeMap<(usize, VariantKey), (String, BTreeSet<VariantKey>)> = BTreeMap::new();
+    let mut add_part = |record: &ClinVarRecord, longer: Vec<VariantKey>| {
+        if !longer.is_empty() {
+            let place = (get_chromosome_order(&record.chr), record.key());
+            parts.entry(place).or_insert_with(|| (describe(record), BTreeSet::new())).1.extend(longer);
+        }
+    };
     for (line_number, line) in open_text(input_path)?.lines().enumerate() {
         let Some(variant) = parse_input_line(&line?) else { continue };
         if input.skips_mt && variant.chr == "MT" {
             continue;
         }
-        let longer_with = |indices: &[usize]| -> Vec<VariantKey> {
-            let has_letter = |alleles: &[usize]| alleles.iter().any(|index| indices.contains(index));
-            let changes = variant.carried.iter().filter(|(change, _)| !single_letters(change).is_empty());
-            changes.filter(|(_, alleles)| has_letter(alleles)).map(|(change, _)| change.clone()).collect()
-        };
-        let letters = variant.letters.into_iter().map(|(key, indices)| (key, longer_with(&indices), indices));
-        let letters: Vec<_> = letters.collect();
-        let whole = variant.carried.into_iter().map(|(key, indices)| (key, Vec::new(), indices));
-        for (key, longer, allele_indices) in whole.chain(letters) {
-            if let Some(record) = clinvar.records.get(&key) {
+        let whole = variant.carried.iter().map(|(key, indices)| (key, true, indices));
+        let letters = variant.letters.iter().map(|(key, indices)| (key, false, indices));
+        for (key, is_alone, allele_indices) in whole.chain(letters) {
+            // One allele can have a letter alone, and another one the same letter in a longer change.
+            let has_letter = |alleles: &[usize]| alleles.iter().any(|index| allele_indices.contains(index));
+            let changes = variant.carried.iter().filter(|(change, _)| *change != key && !single_letters(change).is_empty());
+            let longer: Vec<VariantKey> =
+                changes.filter(|(_, alleles)| has_letter(alleles)).map(|(change, _)| change.clone()).collect();
+            if let Some(record) = clinvar.records.get(key) {
+                add_part(record, longer.clone());
                 let found = FinalRecord {
                     clinvar: record.clone(),
                     annotation: Annotation::default(),
@@ -1249,23 +1260,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                     failed_filters: variant.failed_filters.clone(),
                     frequencies: PopulationFrequencies::default(),
                 };
-                if longer.is_empty() {
+                if is_alone {
                     reported.insert(key.clone());
                     final_records.push(found);
                 } else {
-                    found_as_letters.push((key.clone(), found, longer.clone()));
+                    found_as_letters.push((key.clone(), found));
                 }
             }
-            if split_letters.contains(&key) {
+            if split_letters.contains(key) {
                 let call = LetterCall {
                     line: line_number,
                     genotype: variant.genotype.clone(),
-                    allele_indices,
+                    allele_indices: allele_indices.clone(),
                     phase_set: variant.phase_set.clone(),
                     failed_filters: variant.failed_filters.clone(),
-                    longer,
+                    longer: if is_alone { Vec::new() } else { longer },
                 };
-                letter_calls.entry(key).or_default().push(call);
+                letter_calls.entry(key.clone()).or_default().push(call);
             }
         }
         match clinvar.reference_bases.get(&(variant.chr, variant.pos)) {
@@ -1274,17 +1285,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
-    let describe = |record: &ClinVarRecord| {
-        format!("{}:{} {} ({})", record.chr, record.pos, record.dna_change(), record.clnsig)
-    };
-    let describe_part = |record: &ClinVarRecord, longer: &[VariantKey]| {
-        let longer: Vec<String> = longer.iter().map(|(_, _, r, a)| format!("{r} -> {a}")).collect();
-        format!("{} in {}", describe(record), longer.join(" and "))
-    };
-    let mut parts = Vec::new();
     // A letter with a record of its own is in the report with that one.
-    for (key, found, longer) in found_as_letters {
-        parts.push(describe_part(&found.clinvar, &longer));
+    for (key, found) in found_as_letters {
         if reported.insert(key) {
             final_records.push(found);
         }
@@ -1298,10 +1300,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         match is_shared {
             Some(true) => {
                 let has_more = |change: &&VariantKey| single_letters(change).iter().any(|letter| !letters.contains(letter));
-                let longer: BTreeSet<&VariantKey> = calls.iter().flat_map(|call| &call.longer).filter(has_more).collect();
-                if !longer.is_empty() {
-                    parts.push(describe_part(record, &longer.into_iter().cloned().collect::<Vec<_>>()));
-                }
+                add_part(record, calls.iter().flat_map(|call| &call.longer).filter(has_more).cloned().collect());
                 let call = calls.iter().find(|call| !call.is_on_every_copy()).unwrap_or(&calls[0]);
                 let filters: BTreeSet<&str> =
                     calls.iter().filter_map(|call| call.failed_filters.as_deref()).flat_map(|f| f.split(';')).collect();
@@ -1319,10 +1318,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     if !parts.is_empty() {
+        let describe_part = |(change, longer): &(String, BTreeSet<VariantKey>)| {
+            let longer: Vec<String> = longer.iter().map(|(_, _, r, a)| format!("{r} -> {a}")).collect();
+            format!("{change} in {}", longer.join(" and "))
+        };
         warnings.push(format!(
             "The sample has {} of ClinVar's changes as part of a longer change. ClinVar describes each of them alone, and the effect of the longer change can be another one: {}.",
             parts.len(),
-            parts.join(", ")
+            parts.values().map(describe_part).collect::<Vec<_>>().join(", ")
         ));
     }
     if !undecided.is_empty() {
