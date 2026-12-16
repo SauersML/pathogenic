@@ -21,5 +21,5 @@
     "ghcr.io/devcontainers/features/rust:1": {},
     "ghcr.io/devcontainers/features/python:1": {}
   },
-  "postStartCommand": "apt-get update && apt-get install pkg-config libssl-dev && cargo build --release && ln -sf \"${PWD}/target/release/pathogenic_variant_finder\" /usr/local/bin/pathogenic"
+  "postStartCommand": "apt-get update && apt-get install -y pkg-config libssl-dev && cargo install --locked --path ."
 }

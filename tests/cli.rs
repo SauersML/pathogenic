@@ -41,7 +41,7 @@ fn run_build(build: &str, onekg: &str, test: &str, input: &str, flags: &[&str]) 
     fs::copy(fixture(&format!("{onekg}.csi")), data.join(format!("1000GENOMES-phase_3_{cached}_vcf.gz.csi"))).unwrap();
     fs::write(dir.join("sample.vcf"), input).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_pathogenic_variant_finder"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pathogenic"))
         .current_dir(&dir)
         .env("HTTPS_PROXY", "http://127.0.0.1:9") // a download would fail, not reach a server
         .args(["--build", build, "--input", "sample.vcf"])

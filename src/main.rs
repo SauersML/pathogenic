@@ -75,7 +75,8 @@ fn download_file(url: &str, out_path: &Path, log_file: &mut File) -> Result<(), 
         // At most one chunk per byte, so that every range is non-empty.
         let num_chunks = (rayon::current_num_threads() as u64).min(total_size);
         let chunk_size = total_size / num_chunks;
-        let fetch = |index: u64| -> Result<Vec<u8>, String> {
+        File::create(&part_path)?;
+        (0..num_chunks).into_par_iter().try_for_each(|index| -> Result<(), String> {
             let start = index * chunk_size;
             let end = if index == num_chunks - 1 { total_size - 1 } else { start + chunk_size - 1 };
             let failed = |reason: String| format!("download of {url} failed: chunk {index} (bytes {start}-{end}): {reason}");
@@ -88,19 +89,18 @@ fn download_file(url: &str, out_path: &Path, log_file: &mut File) -> Result<(), 
             if response.status() != StatusCode::PARTIAL_CONTENT {
                 return Err(failed(format!("server answered {} instead of 206 Partial Content", response.status())));
             }
-            let mut bytes = Vec::new();
-            pb.wrap_read(response).read_to_end(&mut bytes).map_err(|e| failed(e.to_string()))?;
+            let write = |mut file: File| {
+                file.seek(SeekFrom::Start(start))?;
+                std::io::copy(&mut pb.wrap_read(response), &mut file)
+            };
+            let received =
+                OpenOptions::new().write(true).open(&part_path).and_then(write).map_err(|e| failed(e.to_string()))?;
             let expected = end - start + 1;
-            if bytes.len() as u64 != expected {
-                return Err(failed(format!("received {} of {expected} bytes", bytes.len())));
+            if received != expected {
+                return Err(failed(format!("received {received} of {expected} bytes")));
             }
-            Ok(bytes)
-        };
-        let chunks = (0..num_chunks).into_par_iter().map(fetch).collect::<Result<Vec<_>, _>>()?;
-        let mut file = File::create(&part_path)?;
-        for chunk in chunks {
-            file.write_all(&chunk)?;
-        }
+            Ok(())
+        })?;
     }
     pb.finish();
     fs::rename(&part_path, out_path)?;
