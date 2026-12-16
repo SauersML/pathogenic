@@ -5,7 +5,6 @@ use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -48,187 +47,61 @@ struct Args {
     markdown_report: bool,
 }
 
-/// Custom error type for downloads
-#[derive(Debug)]
-enum DownloadError {
-    Io(std::io::Error),
-    Reqwest(reqwest::Error),
-    /// One byte range of a parallel download failed, so the file was not written
-    Chunk {
-        url: String,
-        index: usize,
-        start: u64,
-        end: u64,
-        reason: String,
-    },
+fn progress_bar(total: u64, count: &str) -> ProgressBar {
+    let template = format!("{{spinner:.green}} [{{elapsed_precise}}] [{{bar:40.cyan/blue}}] {count} ({{eta}})");
+    ProgressBar::new(total).with_style(ProgressStyle::default_bar().template(&template).unwrap().progress_chars("=>-"))
 }
 
-impl fmt::Display for DownloadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DownloadError::Io(e) => write!(f, "IO error: {e}"),
-            DownloadError::Reqwest(e) => write!(f, "Reqwest error: {e}"),
-            DownloadError::Chunk { url, index, start, end, reason } => write!(
-                f,
-                "download of {url} failed: chunk {index} (bytes {start}-{end}): {reason}"
-            ),
-        }
-    }
-}
-impl Error for DownloadError {}
-impl From<std::io::Error> for DownloadError {
-    fn from(e: std::io::Error) -> Self {
-        DownloadError::Io(e)
-    }
-}
-impl From<reqwest::Error> for DownloadError {
-    fn from(e: reqwest::Error) -> Self {
-        DownloadError::Reqwest(e)
-    }
-}
-
-/// Download a remote file with a progress bar using parallel chunk downloads,
-/// if the server supports HTTP range requests. Otherwise, fall back to a single-threaded download.
+/// Download `url` to `out_path`, in parallel if the server supports HTTP range requests.
 /// The file gets its name only when it is complete, so an interrupted download is not used later.
-fn download_file(
-    url: &str,
-    out_path: &Path,
-    log_file: &mut File,
-) -> Result<(), DownloadError> {
-    use std::sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    };
-    use std::thread;
+fn download_file(url: &str, out_path: &Path, log_file: &mut File) -> Result<(), Box<dyn Error>> {
+    use reqwest::{header, StatusCode};
 
     say!(log_file, "  -> Starting download from {url}");
     let part_path = out_path.with_extension("part");
 
     let client = reqwest::blocking::Client::new();
-    let head_resp = client.head(url).send()?.error_for_status()?;
-    let total_size = head_resp
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|s| s.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let accept_ranges = head_resp
-        .headers()
-        .get(reqwest::header::ACCEPT_RANGES)
-        .and_then(|s| s.to_str().ok())
-        .unwrap_or("");
+    let head = client.head(url).send()?.error_for_status()?;
+    let head_value = |name: header::HeaderName| head.headers().get(name).and_then(|value| value.to_str().ok());
+    let total_size = head_value(header::CONTENT_LENGTH).and_then(|size| size.parse::<u64>().ok()).unwrap_or(0);
+    let pb = progress_bar(total_size, "{bytes}/{total_bytes}");
 
-    if total_size == 0 || accept_ranges != "bytes" {
+    if total_size == 0 || head_value(header::ACCEPT_RANGES) != Some("bytes") {
         say!(log_file, "  -> Server does not support parallel downloads; falling back to single-threaded download.");
-        let mut response = client.get(url).send()?.error_for_status()?;
-        let pb = ProgressBar::new(total_size);
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
-                .unwrap()
-                .progress_chars("=>-"),
-        );
+        let response = client.get(url).send()?.error_for_status()?;
+        std::io::copy(&mut pb.wrap_read(response), &mut File::create(&part_path)?)?;
+    } else {
+        // At most one chunk per byte, so that every range is non-empty.
+        let num_chunks = (rayon::current_num_threads() as u64).min(total_size);
+        let chunk_size = total_size / num_chunks;
+        let fetch = |index: u64| -> Result<Vec<u8>, String> {
+            let start = index * chunk_size;
+            let end = if index == num_chunks - 1 { total_size - 1 } else { start + chunk_size - 1 };
+            let failed = |reason: String| format!("download of {url} failed: chunk {index} (bytes {start}-{end}): {reason}");
+            let response = client
+                .get(url)
+                .header(header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .and_then(|response| response.error_for_status())
+                .map_err(|e| failed(e.to_string()))?;
+            if response.status() != StatusCode::PARTIAL_CONTENT {
+                return Err(failed(format!("server answered {} instead of 206 Partial Content", response.status())));
+            }
+            let mut bytes = Vec::new();
+            pb.wrap_read(response).read_to_end(&mut bytes).map_err(|e| failed(e.to_string()))?;
+            let expected = end - start + 1;
+            if bytes.len() as u64 != expected {
+                return Err(failed(format!("received {} of {expected} bytes", bytes.len())));
+            }
+            Ok(bytes)
+        };
+        let chunks = (0..num_chunks).into_par_iter().map(fetch).collect::<Result<Vec<_>, _>>()?;
         let mut file = File::create(&part_path)?;
-        let mut downloaded: u64 = 0;
-        let mut buffer = [0u8; 8192];
-        loop {
-            let bytes_read = response.read(&mut buffer)?;
-            if bytes_read == 0 { break; }
-            file.write_all(&buffer[..bytes_read])?;
-            downloaded += bytes_read as u64;
-            pb.set_position(downloaded);
+        for chunk in chunks {
+            file.write_all(&chunk)?;
         }
-        pb.finish_with_message("Download complete");
-        fs::rename(&part_path, out_path)?;
-        return Ok(());
     }
-
-    // At most one chunk per byte, so that every range is non-empty.
-    let num_chunks = (num_cpus::get() as u64).clamp(1, total_size);
-    let chunk_size = total_size / num_chunks;
-    let mut ranges = Vec::new();
-    for i in 0..num_chunks {
-        let start = i * chunk_size;
-        let end = if i == num_chunks - 1 { total_size - 1 } else { (i + 1) * chunk_size - 1 };
-        ranges.push((start, end));
-    }
-
-    let progress = Arc::new(AtomicU64::new(0));
-    let mut handles = Vec::new();
-
-    for (i, (start, end)) in ranges.into_iter().enumerate() {
-        let client = client.clone();
-        let url = url.to_string();
-        let progress = Arc::clone(&progress);
-        let handle = thread::spawn(move || -> Result<(usize, Vec<u8>), DownloadError> {
-            let fetch = || -> Result<Vec<u8>, String> {
-                let range_header = format!("bytes={}-{}", start, end);
-                let mut resp = client.get(&url)
-                    .header(reqwest::header::RANGE, range_header)
-                    .send()
-                    .and_then(|resp| resp.error_for_status())
-                    .map_err(|e| e.to_string())?;
-                if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                    return Err(format!(
-                        "server answered {} instead of 206 Partial Content",
-                        resp.status()
-                    ));
-                }
-                let mut buf = Vec::new();
-                let mut local_buf = [0u8; 8192];
-                loop {
-                    let n = resp.read(&mut local_buf).map_err(|e| e.to_string())?;
-                    if n == 0 { break; }
-                    buf.extend_from_slice(&local_buf[..n]);
-                    progress.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                let expected = end - start + 1;
-                if buf.len() as u64 != expected {
-                    return Err(format!("received {} of {expected} bytes", buf.len()));
-                }
-                Ok(buf)
-            };
-            fetch().map(|buf| (i, buf)).map_err(|reason| DownloadError::Chunk {
-                url: url.clone(),
-                index: i,
-                start,
-                end,
-                reason,
-            })
-        });
-        handles.push(handle);
-    }
-
-    let pb = ProgressBar::new(total_size);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{total_bytes} ({eta})")
-            .unwrap()
-            .progress_chars("=>-"),
-    );
-
-    // Wait for every chunk to finish, successfully or not. A failed chunk never
-    // delivers its bytes, so waiting for the byte count to reach the total
-    // would never end.
-    while !handles.iter().all(|handle| handle.is_finished()) {
-        pb.set_position(progress.load(Ordering::Relaxed));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    pb.set_position(progress.load(Ordering::Relaxed));
     pb.finish();
-
-    let mut chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(handles.len());
-    for handle in handles {
-        let res = handle.join().map_err(|_| {
-            DownloadError::Io(std::io::Error::other("a download thread panicked"))
-        })??;
-        chunks.push(res);
-    }
-    chunks.sort_by_key(|(i, _)| *i);
-    let mut file = File::create(&part_path)?;
-    for (_i, data) in chunks {
-        file.write_all(&data)?;
-    }
     fs::rename(&part_path, out_path)?;
     Ok(())
 }
@@ -303,7 +176,6 @@ struct ClinVarRecord {
     ref_allele: String,
     alt_allele: String,
     clnsig: String,
-    is_alt_pathogenic: bool,
     /// Every gene symbol ClinVar gives for the variant, separated by `|`. The
     /// order does not say which gene the classification is about.
     genes: Option<String>,
@@ -467,7 +339,6 @@ fn parse_clinvar_line(line: &str, include_vus: bool, include_benign: bool) -> Op
                 ref_allele: ref_allele.to_string(),
                 alt_allele: alt.to_string(),
                 clnsig: clnsig.to_string(),
-                is_alt_pathogenic: classification.category() == "pathogenic",
                 genes: genes.clone(),
                 allele_id: info_map.get("ALLELEID").and_then(|a| a.parse::<i32>().ok()),
                 clnrevstat: info_map.get("CLNREVSTAT").map(|s| s.to_string()),
@@ -894,13 +765,7 @@ fn load_population_frequencies(
     let mut reader = csi::io::IndexedReader::new(File::open(vcf_path)?, index);
 
     let positions: HashSet<(&str, u32)> = wanted.iter().map(|(chr, pos, _, _)| (chr.as_str(), *pos)).collect();
-    let pb = ProgressBar::new(positions.len() as u64);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} ({eta})")
-            .unwrap()
-            .progress_chars("=>-"),
-    );
+    let pb = progress_bar(positions.len() as u64, "{pos}/{len}");
 
     let mut frequencies: HashMap<VariantKey, PopulationFrequencies> = HashMap::new();
     let mut unreadable = 0;
@@ -1321,7 +1186,7 @@ fn write_csv_report(report: &Report, out_path: &Path) -> Result<(), Box<dyn Erro
             clinvar.ref_allele.clone(),
             clinvar.alt_allele.clone(),
             clinvar.clnsig.clone(),
-            clinvar.is_alt_pathogenic.to_string(),
+            (clinvar.classification.category() == "pathogenic").to_string(),
             clinvar.classification.category().to_string(),
             clinvar.genes.clone().unwrap_or_default(),
             clinvar.allele_id.map(|id| id.to_string()).unwrap_or_default(),
@@ -1477,25 +1342,23 @@ fn generate_markdown_report(report: &Report, out_path: &Path) -> Result<(), Box<
     writeln!(md_file)?;
     writeln!(md_file, "---")?;
 
-    write_disclaimer_section(&mut md_file)?;
+    write!(md_file, "{DISCLAIMER}")?;
     write_summary_section(&mut md_file, report)?;
     for (id, title, records) in &sections {
         write_variant_section(&mut md_file, id, title, records)?;
     }
-    write_understanding_section(&mut md_file)
-}
-
-/// Write the disclaimer section
-fn write_disclaimer_section(md_file: &mut File) -> Result<(), Box<dyn Error>> {
-    writeln!(md_file, "<a id=\"disclaimer\"></a>")?;
-    writeln!(md_file, "# Disclaimer")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "> **Important:** This report is provided for educational purposes only. Results generated or reported by the Pathogenic Variant Finder should not be used for medical diagnosis or to inform clinical decisions without proper validation by qualified healthcare professionals. The developers make no warranties, express or implied, regarding the accuracy, completeness, or reliability of the information provided by this tool. Users should be aware that variant classifications and pathogenicity assessments may change over time as new evidence emerges. Always consult with certified genetic counselors, clinical geneticists, or other appropriate healthcare providers for the interpretation of genetic variants in a medical context.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "---")?;
-    
+    write!(md_file, "{UNDERSTANDING}")?;
     Ok(())
 }
+
+/// The disclaimer section of the markdown report
+const DISCLAIMER: &str = r#"<a id="disclaimer"></a>
+# Disclaimer
+
+> **Important:** This report is provided for educational purposes only. Results generated or reported by the Pathogenic Variant Finder should not be used for medical diagnosis or to inform clinical decisions without proper validation by qualified healthcare professionals. The developers make no warranties, express or implied, regarding the accuracy, completeness, or reliability of the information provided by this tool. Users should be aware that variant classifications and pathogenicity assessments may change over time as new evidence emerges. Always consult with certified genetic counselors, clinical geneticists, or other appropriate healthcare providers for the interpretation of genetic variants in a medical context.
+
+---
+"#;
 
 /// Write the summary section
 fn write_summary_section(md_file: &mut File, report: &Report) -> Result<(), Box<dyn Error>> {
@@ -1675,48 +1538,42 @@ fn write_variant_details(md_file: &mut File, record: &FinalRecord) -> Result<(),
     Ok(())
 }
 
-/// Write the understanding section of the markdown report
-fn write_understanding_section(md_file: &mut File) -> Result<(), Box<dyn Error>> {
-    writeln!(md_file, "<a id=\"understanding-this-report\"></a>")?;
-    writeln!(md_file, "## Understanding This Report")?;
-    writeln!(md_file)?;
-    
-    writeln!(md_file, "**Clinical Significance Categories:**")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Pathogenic variants** are genetic changes that have strong evidence for causing disease or health conditions.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Likely Pathogenic variants** have good but not definitive evidence suggesting they cause disease.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Conflicting Interpretations** are variants where different labs or researchers have come to different conclusions about their significance.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Variants of Uncertain Significance (VUS)** are genetic changes where there is currently not enough evidence to determine if they are potentially harmful or harmless.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Likely Benign variants** have good evidence suggesting they do not cause disease.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Benign variants** are genetic changes that are known to be harmless based on strong evidence.")?;
-    writeln!(md_file)?;
-    
-    writeln!(md_file, "**Important Note:** Having a pathogenic or likely pathogenic variant doesn't necessarily mean you will develop the condition, as other factors like environment, lifestyle, and additional genetic factors also play important roles.")?;
-    writeln!(md_file)?;
-    
-    writeln!(md_file, "**Other Terms:**")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Genotype / Zygosity:**")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "  - **1/1, Homozygous** means the variant is present on both copies of the gene.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "  - **0/1, Heterozygous** means the variant is present on only one copy of the gene.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "  - **1, Hemizygous** means the variant is present on the only copy of the gene, as on the X or Y chromosome of a person who has one of each. Some input files write this as 1/1.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "  - **Homoplasmic** and **Heteroplasmic** mean that a mitochondrial variant was called in all or in part of the mitochondrial DNA.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Population Frequencies** show how common the variant is in different populations. Rare variants (low percentage) may be more significant than common ones.")?;
-    writeln!(md_file)?;
-    writeln!(md_file, "- **Review Stars** indicate the level of review in ClinVar, with more stars representing more thorough evaluation.")?;
-    
-    Ok(())
-}
+/// The section that explains the terms of the markdown report
+const UNDERSTANDING: &str = r#"<a id="understanding-this-report"></a>
+## Understanding This Report
+
+**Clinical Significance Categories:**
+
+- **Pathogenic variants** are genetic changes that have strong evidence for causing disease or health conditions.
+
+- **Likely Pathogenic variants** have good but not definitive evidence suggesting they cause disease.
+
+- **Conflicting Interpretations** are variants where different labs or researchers have come to different conclusions about their significance.
+
+- **Variants of Uncertain Significance (VUS)** are genetic changes where there is currently not enough evidence to determine if they are potentially harmful or harmless.
+
+- **Likely Benign variants** have good evidence suggesting they do not cause disease.
+
+- **Benign variants** are genetic changes that are known to be harmless based on strong evidence.
+
+**Important Note:** Having a pathogenic or likely pathogenic variant doesn't necessarily mean you will develop the condition, as other factors like environment, lifestyle, and additional genetic factors also play important roles.
+
+**Other Terms:**
+
+- **Genotype / Zygosity:**
+
+  - **1/1, Homozygous** means the variant is present on both copies of the gene.
+
+  - **0/1, Heterozygous** means the variant is present on only one copy of the gene.
+
+  - **1, Hemizygous** means the variant is present on the only copy of the gene, as on the X or Y chromosome of a person who has one of each. Some input files write this as 1/1.
+
+  - **Homoplasmic** and **Heteroplasmic** mean that a mitochondrial variant was called in all or in part of the mitochondrial DNA.
+
+- **Population Frequencies** show how common the variant is in different populations. Rare variants (low percentage) may be more significant than common ones.
+
+- **Review Stars** indicate the level of review in ClinVar, with more stars representing more thorough evaluation.
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -1771,7 +1628,6 @@ mod tests {
             let records = parse_clinvar_line(&clinvar_line(clnsig), true, false)
                 .unwrap_or_else(|| panic!("{clnsig} dropped under --include-vus"));
             assert_eq!(records[0].classification.category(), "conflicting", "{clnsig}");
-            assert!(!records[0].is_alt_pathogenic, "{clnsig}");
         }
     }
 
@@ -1800,7 +1656,6 @@ mod tests {
                 ref_allele: "A".to_string(),
                 alt_allele: "G".to_string(),
                 clnsig: "Pathogenic".to_string(),
-                is_alt_pathogenic: classification.category() == "pathogenic",
                 genes: Some(gene.to_string()),
                 allele_id: None,
                 clnrevstat: Some("criteria_provided,_single_submitter".to_string()),
@@ -2120,7 +1975,7 @@ mod tests {
     }
 
     /// Downloads `url` into a fresh temporary file; returns the result and the file's bytes, if written.
-    fn download(url: &str, tag: &str) -> (Result<(), DownloadError>, Option<Vec<u8>>) {
+    fn download(url: &str, tag: &str) -> (Result<(), Box<dyn Error>>, Option<Vec<u8>>) {
         let dir = std::env::temp_dir().join(format!("pathogenic-dl-{}-{tag}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let out = dir.join("file");
