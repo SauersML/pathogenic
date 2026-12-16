@@ -142,6 +142,32 @@ def read_sample(path):
     return carried
 
 
+def single_letters(variant):
+    """The single-letter changes in a change of several letters"""
+    chromosome, position, ref, alt = variant
+    return [(chromosome, position + i, r, a) for i, (r, a) in enumerate(zip(ref, alt)) if r != a]
+
+
+def show_neighbours(carried, clinvar, wanted):
+    """Neighbouring letters that ClinVar has as one change and the input as several, or the reverse.
+    Neither the program nor bcftools norm finds these."""
+    def classes(variant):
+        return {name for _, clnsig in clinvar.get(variant, ()) if (name := reported_as(clnsig, wanted))}
+
+    letters = {variant: genotype for variant, (genotype, _) in carried.items() if len(variant[2]) == len(variant[3]) == 1}
+    for variant, (genotype, _) in carried.items():
+        if len(variant[2]) == len(variant[3]) > 1:
+            letters.update((letter, genotype) for letter in single_letters(variant))
+    joined = [variant for variant in clinvar if len(variant[2]) == len(variant[3]) > 1 and variant not in carried
+              and classes(variant) and all(letter in letters for letter in single_letters(variant))]
+    split = [letter for letter in letters if letter not in carried and classes(letter)]
+    for title, found in (("ClinVar has as one change, the input as several", joined), ("the reverse", split)):
+        counts = collections.Counter(name for variant in found for name in classes(variant))
+        say(f"  neighbouring letters, {title}: {len(found)}", dict(counts))
+        for variant in sorted(found, key=lambda variant: "pathogenic" not in classes(variant))[:8]:
+            say("    ", *variant, classes(variant), "GT", *[letters.get(letter) for letter in single_letters(variant)])
+
+
 def run_program(path, flags):
     reports = f"{WORK}/reports"
     shutil.rmtree(reports, ignore_errors=True)
@@ -252,6 +278,7 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
             say(f"   {title}:")
             show(path, alleles, where)
 
+    show_neighbours(carried, clinvar, wanted)
     as_in_reference = [row for row in rows if row["Alternate Allele"] == "."]
     wrong = [row for row in as_in_reference if row["ClinVar Allele ID"] not in as_reference or "0" not in re.split(r"[/|]", row["Genotype"])]
     say(f"  variants of the reference genome itself: {len(as_in_reference)} reported, {len(wrong)} of them wrongly")
