@@ -9,9 +9,6 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use noodles::vcf::variant::record::info::field::{value::Array, Value};
-use noodles::vcf::io::indexed_reader::IndexedReader;
-use noodles::vcf::variant::record::AlternateBases;
 use noodles::core::region::Region;
 use noodles::csi;
 
@@ -236,19 +233,12 @@ fn download_file(
     Ok(())
 }
 
-/// Parse the semicolon-delimited INFO field into a HashMap
-fn parse_info_field(info_str: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for item in info_str.split(';') {
-        if item.is_empty() {
-            continue;
-        }
-        let mut kv = item.splitn(2, '=');
-        let key = kv.next().unwrap_or("").to_string();
-        let val = kv.next().unwrap_or("").to_string();
-        map.insert(key, val);
-    }
-    map
+/// The entries of a semicolon-delimited INFO field; a flag has an empty value
+fn parse_info_field(info: &str) -> HashMap<&str, &str> {
+    info.split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.split_once('=').unwrap_or((entry, "")))
+        .collect()
 }
 
 /// Convert ClinVar review status to a star rating
@@ -282,28 +272,28 @@ fn normalize_chromosome(chrom: &str) -> String {
     canonical.to_string()
 }
 
-/// The shortest way to write one REF/ALT pair: bases shared at the end are
-/// removed first, then bases shared at the start, keeping one base of each.
+/// One change to the reference: chromosome, position, removed bases, added bases
+type VariantKey = (String, u32, String, String);
+
+/// The change that one REF/ALT pair makes, without the bases that they share
+/// (first those at the end, then those at the start).
 ///
-/// ClinVar writes every allele this way. A record with several ALT alleles
-/// cannot, because its REF must cover them all: in `CTT -> C,CTTT` the second
-/// allele is ClinVar's `C -> CT`. Symbolic alleles are returned unchanged.
-fn trim_alleles(pos: u32, ref_allele: &str, alt_allele: &str) -> (u32, String, String) {
+/// The files write one insertion or deletion in different ways: ClinVar has the
+/// base before it (`ATCT -> A`), Ensembl's 1000 Genomes file has the whole
+/// repeat that it is in (`TCTT -> T`, one position later), and a record with
+/// several ALT alleles has a REF that covers them all. All of these give the
+/// same key. Alleles that are not bases, such as `<DEL>`, are kept as they are.
+fn variant_key(chr: &str, pos: u32, ref_allele: &str, alt_allele: &str) -> VariantKey {
     let is_bases = |allele: &str| !allele.is_empty() && allele.bytes().all(|b| b.is_ascii_alphabetic());
     if !is_bases(ref_allele) || !is_bases(alt_allele) {
-        return (pos, ref_allele.to_string(), alt_allele.to_string());
+        return (chr.to_string(), pos, ref_allele.to_string(), alt_allele.to_string());
     }
     let (r, a) = (ref_allele.to_ascii_uppercase(), alt_allele.to_ascii_uppercase());
-    let shortest = r.len().min(a.len());
-    let suffix = r.bytes().rev().zip(a.bytes().rev()).take_while(|(x, y)| x == y).count().min(shortest - 1);
+    let suffix = r.bytes().rev().zip(a.bytes().rev()).take_while(|(x, y)| x == y).count();
     let (r, a) = (&r[..r.len() - suffix], &a[..a.len() - suffix]);
-    let shortest = r.len().min(a.len());
-    let prefix = r.bytes().zip(a.bytes()).take_while(|(x, y)| x == y).count().min(shortest - 1);
-    (pos + prefix as u32, r[prefix..].to_string(), a[prefix..].to_string())
+    let prefix = r.bytes().zip(a.bytes()).take_while(|(x, y)| x == y).count();
+    (chr.to_string(), pos + prefix as u32, r[prefix..].to_string(), a[prefix..].to_string())
 }
-
-/// A variant's chromosome, position, REF and ALT
-type VariantKey = (String, u32, String, String);
 
 /// A specialized type for records from the ClinVar VCF
 #[derive(Debug, Clone)]
@@ -328,7 +318,7 @@ struct ClinVarRecord {
 
 impl ClinVarRecord {
     fn key(&self) -> VariantKey {
-        (self.chr.clone(), self.pos, self.ref_allele.clone(), self.alt_allele.clone())
+        variant_key(&self.chr, self.pos, &self.ref_allele, &self.alt_allele)
     }
 }
 
@@ -480,8 +470,8 @@ fn parse_clinvar_line(line: &str, include_vus: bool, include_benign: bool) -> Op
                 is_alt_pathogenic: classification.category() == "pathogenic",
                 genes: genes.clone(),
                 allele_id: info_map.get("ALLELEID").and_then(|a| a.parse::<i32>().ok()),
-                clnrevstat: info_map.get("CLNREVSTAT").cloned(),
-                clndn: info_map.get("CLNDN").cloned(),
+                clnrevstat: info_map.get("CLNREVSTAT").map(|s| s.to_string()),
+                clndn: info_map.get("CLNDN").map(|s| s.to_string()),
                 af_esp: frequency("AF_ESP"),
                 af_exac: frequency("AF_EXAC"),
                 af_tgp: frequency("AF_TGP"),
@@ -555,16 +545,6 @@ fn parse_clinvar_vcf_gz(
     Ok((map, file_date))
 }
 
-/// One allele that the sample's genotype holds, written as ClinVar writes it
-#[derive(Debug)]
-struct CarriedAllele {
-    /// 1-based VCF allele index, which the genotype refers to
-    index: usize,
-    pos: u32,
-    ref_allele: String,
-    alt_allele: String,
-}
-
 /// A specialized type for user input variants
 #[derive(Debug)]
 struct InputVariant {
@@ -572,8 +552,8 @@ struct InputVariant {
     pos: u32,
     /// The first base of REF as written in the record
     ref_base: u8,
-    /// The ALT alleles in the genotype
-    carried: Vec<CarriedAllele>,
+    /// The ALT alleles in the genotype, by the 1-based VCF allele index that it refers to them with
+    carried: Vec<(usize, VariantKey)>,
     genotype: String,
     /// The filters that this call failed, from FILTER and the sample's FT
     failed_filters: Option<String>,
@@ -601,6 +581,7 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
     if line.starts_with('#') || cols.len() < 5 {
         return None;
     }
+    let chr = normalize_chromosome(cols[0]);
     let pos = cols[1].parse::<u32>().ok()?;
     let ref_allele = cols[3];
     let alts: Vec<&str> = cols[4].split(',').collect();
@@ -624,14 +605,11 @@ fn parse_input_line(line: &str) -> Option<InputVariant> {
     indices.dedup();
     let carried = indices
         .into_iter()
-        .filter_map(|index| {
-            let (pos, ref_allele, alt_allele) = trim_alleles(pos, ref_allele, alts.get(index - 1)?);
-            Some(CarriedAllele { index, pos, ref_allele, alt_allele })
-        })
+        .filter_map(|index| Some((index, variant_key(&chr, pos, ref_allele, alts.get(index - 1)?))))
         .collect();
 
     Some(InputVariant {
-        chr: normalize_chromosome(cols[0]),
+        chr,
         pos,
         ref_base: ref_allele.bytes().next()?.to_ascii_uppercase(),
         carried,
@@ -817,7 +795,8 @@ type Annotation = [String; ANNOTATION_COLUMNS.len()];
 /// Parse the ClinVar pathogenic summary TSV for deeper annotation
 ///
 /// The table has one row for each variant and condition. A variant's rows are
-/// merged: each column lists its distinct values, separated by "; ".
+/// merged: each column lists its distinct values, separated by "; ". Two columns
+/// are lists already, separated by ";".
 fn parse_clinvar_tsv(
     tsv_path: &Path,
     build: &str,
@@ -842,7 +821,7 @@ fn parse_clinvar_tsv(
     let alt_column = column(&format!("{assembly}_AlternateAlleleVCF"))?;
     let mut annotation_columns = Vec::new();
     for (name, _) in ANNOTATION_COLUMNS {
-        annotation_columns.push(column(name)?);
+        annotation_columns.push((column(name)?, matches!(name, "ModeOfInheritance" | "Citations")));
     }
 
     let mut row_count = 0;
@@ -852,9 +831,13 @@ fn parse_clinvar_tsv(
         row_count += 1;
         // Rows without a position in this build have no key to be found by.
         let Ok(pos) = row[pos_column].parse::<u32>() else { continue };
-        let key = (normalize_chromosome(&row[chr_column]), pos, row[ref_column].to_string(), row[alt_column].to_string());
-        for (merged, &index) in map.entry(key).or_default().iter_mut().zip(&annotation_columns) {
-            add_distinct(merged, &row[index]);
+        let key = variant_key(&normalize_chromosome(&row[chr_column]), pos, &row[ref_column], &row[alt_column]);
+        for (merged, &(index, is_list)) in map.entry(key).or_default().iter_mut().zip(&annotation_columns) {
+            if is_list {
+                row[index].split(';').for_each(|value| add_distinct(merged, value.trim()));
+            } else {
+                add_distinct(merged, &row[index]);
+            }
         }
     }
 
@@ -886,14 +869,16 @@ fn load_population_frequencies(
     vcf_path: &Path,
     index_path: &Path,
     wanted: &HashSet<VariantKey>,
+    warnings: &mut Vec<String>,
     log_file: &mut File,
 ) -> Result<HashMap<VariantKey, PopulationFrequencies>, Box<dyn Error>> {
     say!(log_file, "[STEP] Querying 1000 Genomes frequency VCF: {}", vcf_path.display());
     let index = csi::io::Reader::new(File::open(index_path)?)
         .read_index()
         .map_err(|e| format!("Failed to read {}: {e}", index_path.display()))?;
-    let mut reader = IndexedReader::new(File::open(vcf_path)?, index);
-    let header = reader.read_header().map_err(|e| format!("Failed to read {}: {e}", vcf_path.display()))?;
+    // This reader gives whole lines. The VCF reader of noodles stops at an empty INFO entry
+    // (";;"), and in this file most records with clinical flags have one.
+    let mut reader = csi::io::IndexedReader::new(File::open(vcf_path)?, index);
 
     let positions: HashSet<(&str, u32)> = wanted.iter().map(|(chr, pos, _, _)| (chr.as_str(), *pos)).collect();
     let pb = ProgressBar::new(positions.len() as u64);
@@ -905,62 +890,45 @@ fn load_population_frequencies(
     );
 
     let mut frequencies: HashMap<VariantKey, PopulationFrequencies> = HashMap::new();
-    let mut failed_queries = 0;
+    let mut unreadable = 0;
     for (chr, pos) in &positions {
         pb.inc(1);
-        let region_str = format!("{chr}:{pos}-{pos}");
+        // A record can start before the change it describes, by the bases that REF and ALT share.
+        let region_str = format!("{chr}:{}-{pos}", pos.saturating_sub(50).max(1));
         let region: Region = region_str.parse()?;
-        let query = match reader.query(&header, &region) {
-            Ok(query) => query,
+        let records = match reader.query(&region) {
+            Ok(records) => records,
             Err(e) => {
-                writeln!(log_file, "  -> Failed to query region {region_str}: {e}")?;
-                failed_queries += 1;
+                // The file has no mitochondrial records, for one
+                writeln!(log_file, "  -> No 1000 Genomes data for {region_str}: {e}")?;
                 continue;
             }
         };
-        for record in query {
+        for record in records {
             let record = match record {
                 Ok(record) => record,
                 Err(e) => {
-                    writeln!(log_file, "  -> Error reading a record in region {region_str}: {e}")?;
-                    failed_queries += 1;
+                    writeln!(log_file, "  -> Error reading 1000 Genomes data for {region_str}: {e}")?;
+                    unreadable += 1;
                     break;
                 }
             };
-            let Some(Ok(record_pos)) = record.variant_start() else { continue };
-            let record_ref = record.reference_bases().to_string();
-            let record_alts: Vec<String> = record
-                .alternate_bases()
-                .iter()
-                .filter_map(Result::ok)
-                .map(|alt| alt.to_string())
-                .collect();
-            let info = record.info();
-            for (alt_idx, alt) in record_alts.iter().enumerate() {
-                let (pos, ref_allele, alt_allele) = trim_alleles(record_pos.get() as u32, &record_ref, alt);
-                let key = (record.reference_sequence_name().to_string(), pos, ref_allele, alt_allele);
+            let line: &str = record.as_ref();
+            let cols: Vec<&str> = line.split('\t').collect();
+            let (Some(Ok(record_pos)), Some(info)) = (cols.get(1).map(|pos| pos.parse::<u32>()), cols.get(7)) else {
+                continue;
+            };
+            for (alt_index, alt) in cols[4].split(',').enumerate() {
+                let key = variant_key(&normalize_chromosome(cols[0]), record_pos, cols[3], alt);
                 if !wanted.contains(&key) {
                     continue;
                 }
-                let get_freq = |key: &str| -> Option<f64> {
-                    match info.get(&header, key) {
-                        Some(Ok(Some(Value::Array(Array::Float(values))))) => {
-                            let mut iter = values.iter();
-                            if let Some(Ok(Some(f))) = iter.nth(alt_idx) {
-                                // Through text, so that 0.3 does not become 0.30000001192092896.
-                                f.to_string().parse().ok()
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                };
+                let info = parse_info_field(info);
                 // Ensembl lists alleles that 1000 Genomes did not see with a frequency of 0. If
                 // two records have the same variant, the observed frequency is the larger one.
                 let known = frequencies.entry(key).or_default();
                 for (value, (code, _)) in known.iter_mut().zip(POPULATIONS) {
-                    let found = get_freq(code);
+                    let found = info.get(code).and_then(|list| list.split(',').nth(alt_index)?.parse::<f64>().ok());
                     if found > *value {
                         *value = found;
                     }
@@ -970,13 +938,13 @@ fn load_population_frequencies(
     }
     pb.finish_and_clear();
 
-    say!(
-        log_file,
-        "  -> Found frequencies for {} of {} variants ({failed_queries} of {} position queries failed)",
-        frequencies.len(),
-        wanted.len(),
-        positions.len()
-    );
+    if unreadable > 0 {
+        warnings.push(format!(
+            "The 1000 Genomes file could not be read at {unreadable} positions, so frequencies are missing. To download it again, delete {}.",
+            vcf_path.display()
+        ));
+    }
+    say!(log_file, "  -> Found frequencies for {} of {} variants", frequencies.len(), wanted.len());
     Ok(frequencies)
 }
 
@@ -1189,14 +1157,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .par_iter()
         .flat_map_iter(|iv| {
             let mut found = Vec::new();
-            for allele in &iv.carried {
-                let key = (iv.chr.clone(), allele.pos, allele.ref_allele.clone(), allele.alt_allele.clone());
-                if let Some(clinvar) = clinvar_map.get(&key) {
+            for (allele_index, key) in &iv.carried {
+                if let Some(clinvar) = clinvar_map.get(key) {
                     found.push(FinalRecord {
                         clinvar: clinvar.clone(),
-                        annotation: tsv_map.get(&key).cloned().unwrap_or_default(),
+                        annotation: tsv_map.get(key).cloned().unwrap_or_default(),
                         genotype: iv.genotype.clone(),
-                        allele_index: allele.index,
+                        allele_index: *allele_index,
                         failed_filters: iv.failed_filters.clone(),
                         frequencies: PopulationFrequencies::default(),
                     });
@@ -1208,7 +1175,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     say!(log_file, "  -> Matched {} variants in ClinVar", final_records.len());
 
     let wanted: HashSet<VariantKey> = final_records.iter().map(|r| r.clinvar.key()).collect();
-    let frequencies = load_population_frequencies(&onekg_file_path, &onekg_index_path, &wanted, &mut log_file)?;
+    let frequencies =
+        load_population_frequencies(&onekg_file_path, &onekg_index_path, &wanted, &mut warnings, &mut log_file)?;
     for record in &mut final_records {
         record.frequencies = frequencies.get(&record.clinvar.key()).copied().unwrap_or_default();
     }
@@ -1644,7 +1612,7 @@ fn write_variant_details(md_file: &mut File, record: &FinalRecord) -> Result<(),
     let molecular_effect = record.note("MolecularConsequence");
     if !molecular_effect.is_empty() {
         writeln!(md_file, "**Molecular Effects:**")?;
-        writeln!(md_file, "- Type: {molecular_effect}")?;
+        writeln!(md_file, "- Type: {}", molecular_effect.replace('_', " "))?;
         writeln!(md_file)?;
     }
 
@@ -1667,15 +1635,12 @@ fn write_variant_details(md_file: &mut File, record: &FinalRecord) -> Result<(),
 
     // The TSV is a snapshot that can be older than the ClinVar VCF. Its own
     // classification is left out, because it could contradict the current one.
-    let mut seen = HashSet::new();
-    let citations: Vec<&str> =
-        record.note("Citations").split(';').map(str::trim).filter(|citation| seen.insert(*citation)).collect();
-    let citations = citations.join(", ");
+    let last_evaluated = record.note("DateLastEvaluated").split("; ").max().unwrap_or_default();
     for (label, text) in [
         ("Mode of Inheritance", record.note("ModeOfInheritance")),
         ("Preferred Values", record.note("PreferredValues")),
-        ("Research Citations", citations.as_str()),
-        ("Date Last Evaluated (in the annotation snapshot)", record.note("DateLastEvaluated")),
+        ("Research Citations", record.note("Citations")),
+        ("Date Last Evaluated (in the annotation snapshot)", last_evaluated),
     ] {
         if !text.is_empty() {
             writeln!(md_file, "> **{label}:** {text}")?;
@@ -1927,21 +1892,17 @@ mod tests {
         }
     }
 
-    /// The alleles that the sample carries in one input line, as (index, pos, ref, alt)
-    fn carried(line: &str) -> Vec<(usize, u32, String, String)> {
-        let variant = parse_input_line(line).unwrap();
-        variant.carried.into_iter().map(|a| (a.index, a.pos, a.ref_allele, a.alt_allele)).collect()
-    }
-
     #[test]
     fn phased_and_multiallelic_calls_mark_the_alleles_they_hold() {
-        let allele = |index: usize, alt: &str| (index, 100u32, "A".to_string(), alt.to_string());
-        let line = |genotype: &str| format!("1\t100\t.\tA\tG,T\t.\tPASS\t.\tGT\t{genotype}");
-        assert_eq!(carried(&line("0|2")), vec![allele(2, "T")]);
-        assert_eq!(carried(&line("2/1")), vec![allele(1, "G"), allele(2, "T")]);
-        assert_eq!(carried(&line("1/1")), vec![allele(1, "G")]);
+        let allele = |index: usize, alt: &str| (index, variant_key("1", 100, "A", alt));
+        let carried = |genotype: &str| {
+            parse_input_line(&format!("1\t100\t.\tA\tG,T\t.\tPASS\t.\tGT\t{genotype}")).unwrap().carried
+        };
+        assert_eq!(carried("0|2"), vec![allele(2, "T")]);
+        assert_eq!(carried("2/1"), vec![allele(1, "G"), allele(2, "T")]);
+        assert_eq!(carried("1/1"), vec![allele(1, "G")]);
         // An index without an ALT allele is a malformed call, not a variant.
-        assert!(carried(&line("0/3")).is_empty());
+        assert!(carried("0/3").is_empty());
     }
 
     #[test]
@@ -2006,23 +1967,25 @@ mod tests {
     }
 
     #[test]
-    fn alleles_are_trimmed_to_the_form_clinvar_uses() {
+    fn every_way_to_write_a_change_gives_one_key() {
         let cases = [
-            (("A", "G"), (100, "A", "G")),
-            (("a", "g"), (100, "A", "G")),
-            // One REF for several ALT alleles pads the shorter changes.
-            (("CTT", "C"), (100, "CTT", "C")),
-            (("CTT", "CT"), (100, "CT", "C")),
-            (("CTT", "CTTT"), (100, "C", "CT")),
-            (("ATG", "GTG"), (100, "A", "G")),
-            (("ATG", "ATC"), (102, "G", "C")),
-            (("AT", "GC"), (100, "AT", "GC")),
-            (("GAAA", "GA"), (100, "GAA", "G")),
-            (("A", "<DEL>"), (100, "A", "<DEL>")),
-            (("A", "*"), (100, "A", "*")),
+            ((100, "A", "G"), (100, "A", "G")),
+            ((100, "a", "g"), (100, "A", "G")),
+            ((99, "TAG", "TGG"), (100, "A", "G")),
+            ((100, "AT", "GC"), (100, "AT", "GC")),
+            // A deletion after the base before it, and with the repeat it is in
+            ((100, "ATCT", "A"), (101, "TCT", "")),
+            ((101, "TCTT", "T"), (101, "TCT", "")),
+            // An insertion alone, padded by another ALT allele, and with its repeat
+            ((100, "C", "CT"), (101, "", "T")),
+            ((100, "CTT", "CTTT"), (101, "", "T")),
+            ((101, "TT", "TTT"), (101, "", "T")),
+            ((100, "A", "<DEL>"), (100, "A", "<DEL>")),
+            ((100, "A", "*"), (100, "A", "*")),
         ];
-        for ((r, a), (pos, trimmed_r, trimmed_a)) in cases {
-            assert_eq!(trim_alleles(100, r, a), (pos, trimmed_r.to_string(), trimmed_a.to_string()), "{r} -> {a}");
+        for ((pos, r, a), (key_pos, removed, added)) in cases {
+            let expected = ("1".to_string(), key_pos, removed.to_string(), added.to_string());
+            assert_eq!(variant_key("1", pos, r, a), expected, "{pos} {r} -> {a}");
         }
     }
 
