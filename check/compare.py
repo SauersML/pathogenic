@@ -1,0 +1,340 @@
+"""Compare the reports of `pathogenic` with `bcftools norm` and the ClinVar VCF.
+
+    python3 -I check/compare.py GRCh38 target/release/pathogenic WORK_FOLDER
+
+Every input goes two ways. The program under test reads it as it is. bcftools splits and
+left-aligns it, and the same for ClinVar, and equal lines are the expected report. The inputs:
+
+- benchmark genomes of the Genome in a Bottle consortium, with every class of ClinVar record
+- the sites of 1000 Genomes in Ensembl's notation, every ALT carried by the sample
+- ClinVar's own reported records, those at one position joined into records with several ALTs
+"""
+
+import collections
+import csv
+import glob
+import gzip
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+BUILD, PROGRAM, WORK = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
+CHROMOSOMES = [*map(str, range(1, 23)), "X", "Y", "MT"]
+ENSEMBL = "https://ftp.ensembl.org/pub/"
+FASTA = {
+    "GRCh37": ENSEMBL + "grch37/release-110/fasta/homo_sapiens/dna/Homo_sapiens.GRCh37.dna.primary_assembly.fa.gz",
+    "GRCh38": ENSEMBL + "release-110/fasta/homo_sapiens/dna/Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz",
+}[BUILD]
+GIAB = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/"
+GENOMES = {
+    name: f"{GIAB}{folder}/NISTv4.2.1/{BUILD}/{name}_{BUILD}_1_22_v4.2.1_benchmark.vcf.gz"
+    for name, folder in {
+        "HG001": "NA12878_HG001",
+        "HG002": "AshkenazimTrio/HG002_NA24385_son",
+        "HG005": "ChineseTrio/HG005_NA24631_son",
+    }.items()
+}
+CLINVAR = f"{WORK}/clinvar_data/clinvar_{BUILD.upper()}.vcf.gz"
+CATALOGUE = f"{WORK}/clinvar_data/1000GENOMES-phase_3_{BUILD.upper()}.vcf.gz"
+REFERENCE = f"{WORK}/reference.fa"
+DEFAULT = {"pathogenic", "risk_or_drug_response"}
+EVERY = DEFAULT | {"vus", "conflicting", "benign"}
+
+
+def say(*parts):
+    print(*parts, flush=True)
+
+
+def download(url, path):
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response, open(path, "wb") as file:
+                shutil.copyfileobj(response, file, 1 << 20)
+                expected = response.headers.get("Content-Length")
+            if expected and os.path.getsize(path) != int(expected):
+                raise OSError(f"{os.path.getsize(path)} of {expected} bytes")
+            return
+        except OSError as error:
+            say("  download failed:", url, error)
+            time.sleep(20 * (attempt + 1))
+    sys.exit(f"cannot download {url}")
+
+
+def pipeline(*commands):
+    """The lines that a chain of programs prints. Any failure stops the run."""
+    log = open(f"{WORK}/pipeline.log", "w+")
+    processes, source = [], None
+    for command in commands:
+        process = subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, stderr=log, text=True)
+        processes.append(process)
+        source = process.stdout
+    yield from source
+    if any([process.wait() for process in processes]):
+        log.seek(0)
+        sys.exit(f"{commands} failed: {log.read()[-3000:]}")
+
+
+def category(clnsig):
+    """The class of a CLNSIG value and whether it names a risk or a drug response, by the README's rules."""
+    terms = {re.sub(r",_.*", "", term) for term in re.split(r"[/|]", clnsig)}
+    tiers = {
+        "pathogenic": {"Pathogenic", "Likely_pathogenic"},
+        "vus": {"Uncertain_significance", "VUS-high", "VUS-mid", "VUS-low"},
+        "benign": {"Benign", "Likely_benign"},
+    }
+    found = [name for name, names in tiers.items() if terms & names]
+    risk = bool(terms & {"drug_response", "risk_factor", "association", "protective", "Likely_risk_allele", "Established_risk_allele"})
+    if len(found) > 1 or any(term.startswith("Conflicting_") for term in terms):
+        return "conflicting", risk
+    return (found[0] if found else "other"), risk
+
+
+def reported_as(clnsig, wanted):
+    name, risk = category(clnsig)
+    if name in wanted:
+        return name
+    return "risk_or_drug_response" if risk else None
+
+
+def read_clinvar():
+    """ClinVar after bcftools norm: (chromosome, position, REF, ALT) -> [(allele ID, CLNSIG)]"""
+    records, moved, as_reference = collections.defaultdict(list), 0, {}
+    lines = pipeline(
+        ["bcftools", "view", "-t", ",".join(CHROMOSOMES), CLINVAR],
+        ["bcftools", "norm", "-f", REFERENCE, "-c", "w", "--old-rec-tag", "OLD"],
+        ["bcftools", "query", "-u", "-f", "%CHROM\t%POS\t%REF\t%ALT\t%INFO/ALLELEID\t%INFO/CLNSIG\t%INFO/OLD\n"],
+    )
+    total = 0
+    for line in lines:
+        chromosome, position, ref, alt, allele, clnsig, old = line.rstrip("\n").split("\t")
+        total += 1
+        if alt == ".":
+            as_reference[allele] = (chromosome, int(position), ref, clnsig)
+            continue
+        moved += old != "."
+        records[sys.intern(chromosome), int(position), ref, alt].append((allele, sys.intern(clnsig)))
+    doubled = sum(len(entries) > 1 for entries in records.values())
+    say(f"ClinVar: {total} records, {moved} changed by left-aligning, {doubled} variants with more than one record,",
+        f"{len(as_reference)} without an ALT")
+    return records, as_reference
+
+
+def read_sample(path):
+    """The alleles that the first sample carries, after bcftools norm: variant -> (GT, record before)"""
+    names = f"{WORK}/names.txt"
+    with open(names, "w") as file:
+        file.writelines(f"chr{name} {name}\n" for name in CHROMOSOMES)
+        file.write("chrM MT\n")
+    carried = {}
+    lines = pipeline(
+        ["bcftools", "annotate", "--rename-chrs", names, path],
+        ["bcftools", "norm", "-f", REFERENCE, "-c", "w", "-m", "-any", "--old-rec-tag", "OLD"],
+        ["bcftools", "query", "-u", "-f", "%CHROM\t%POS\t%REF\t%ALT\t%INFO/OLD[\t%GT]\n"],
+    )
+    for line in lines:
+        chromosome, position, ref, alt, old, genotype = line.rstrip("\n").split("\t")[:6]
+        if "1" in re.split(r"[/|]", genotype):
+            carried[chromosome, int(position), ref, alt] = genotype, old
+    return carried
+
+
+def run_program(path, flags):
+    reports = f"{WORK}/reports"
+    shutil.rmtree(reports, ignore_errors=True)
+    started = time.time()
+    with open(f"{WORK}/program.log", "w+") as log:
+        process = subprocess.Popen([PROGRAM, "-b", BUILD, "-i", path, *flags], cwd=WORK, stdout=log, stderr=subprocess.STDOUT)
+        _, status, usage = os.wait4(process.pid, 0)
+        log.seek(0)
+        text = log.read()
+    if status:
+        sys.exit(f"pathogenic failed on {path}: {text[-3000:]}")
+    say(f"  pathogenic {' '.join(flags)}: {time.time() - started:.0f} s, at most {usage.ru_maxrss / 1e6:.2f} GB of memory")
+    say(*[f"    {line}\n" for line in text.splitlines() if "[WARN]" in line], sep="", end="") if "[WARN]" in text else None
+    (report,) = glob.glob(f"{reports}/*.csv")
+    with open(report, newline="") as file:
+        return list(csv.DictReader(file))
+
+
+def kind(ref, alt):
+    if len(ref) == len(alt):
+        return "single letter" if len(ref) == 1 else "several letters"
+    return "deletion" if len(ref) > len(alt) else "insertion"
+
+
+def differences(rows, expected):
+    """What the program left out, what it added, and where class or copies differ."""
+    rows = [row for row in rows if row["Alternate Allele"] != "."]
+    reported = {row["ClinVar Allele ID"]: row for row in rows}
+    missed = [allele for allele in expected if allele not in reported]
+    invented = [allele for allele in reported if allele not in expected]
+    other_class, other_copies = [], []
+    for allele in reported.keys() & expected.keys():
+        row, (variant, name, genotype, _) = reported[allele], expected[allele]
+        if row["Significance Category"] != name:
+            other_class.append(allele)
+        copies = re.split(r"[/|]", genotype)
+        if variant[0] not in ("X", "Y", "MT") and "." not in copies and len(copies) == 2:
+            if row["Zygosity"] != ("Homozygous" if copies == ["1", "1"] else "Heterozygous"):
+                other_copies.append(allele)
+    return missed, invented, other_class, other_copies, len(rows) - len(reported)
+
+
+def show(path, alleles, where):
+    """Print some of the differing variants with the input's lines around them."""
+    chosen = {allele: where[allele] for allele in alleles[:12] if where.get(allele)}
+    near = collections.defaultdict(list)
+    for allele, (chromosome, position, *_) in chosen.items():
+        near[chromosome].append((position, allele))
+    lines = collections.defaultdict(list)
+    with (gzip.open if path.endswith("gz") else open)(path, "rt") as file:
+        for line in file:
+            if line[0] == "#":
+                continue
+            fields = line.split("\t", 5)
+            for position, allele in near.get(fields[0].removeprefix("chr"), ()):
+                if abs(int(fields[1]) - position) <= 60:
+                    lines[allele].append(" ".join(f[:40] for f in (fields[1], *fields[3:5], line.rstrip().rsplit("\t", 1)[1].split(":")[0])))
+    for allele, variant in chosen.items():
+        say("     allele", allele, *[str(part)[:60] for part in variant], "| input:", "; ".join(lines[allele][:6]))
+
+
+def compare(name, path, flags, wanted, clinvar, as_reference):
+    say(f"=== {BUILD} {name}")
+    carried = read_sample(path)
+    rows = run_program(path, flags)
+    expected, doubled = {}, 0
+    for variant in carried.keys() & clinvar.keys():
+        entries = [(allele, reported_as(clnsig, wanted)) for allele, clnsig in clinvar[variant]]
+        entries = [entry for entry in entries if entry[1]]
+        doubled += len(entries) > 1
+        for allele, shown_as in entries:
+            expected[allele] = variant, shown_as, *carried[variant]
+    if not expected or not rows:
+        sys.exit("nothing was compared")
+
+    count = collections.Counter(kind(*variant[2:]) for variant, *_ in expected.values())
+    several = sum("," in old.split("|")[3] for *_, old in expected.values() if old != ".")
+    say(f"  sample: {len(carried)} variants; expected in the report: {len(expected)}", dict(count),
+        f"from records with several ALTs: {several}; variants that ClinVar has twice: {doubled}")
+    missed, invented, other_class, other_copies, repeated = differences(rows, expected)
+    say(f"  RESULT {BUILD} {name}: expected {len(expected)}, reported {len(rows)}, missed {len(missed)}, invented {len(invented)},",
+        f"other class {len(other_class)}, other number of copies {len(other_copies)}, reported twice {repeated}")
+
+    where = {allele: (*variant, shown_as, genotype, old) for allele, (variant, shown_as, genotype, old) in expected.items()}
+    if missed:
+        say("   missed:", dict(collections.Counter(kind(*where[allele][2:4]) for allele in missed)))
+        show(path, missed, where)
+    if invented:
+        found = {row["ClinVar Allele ID"]: (row["Chromosome"], int(row["Position"]), row["Reference Allele"], row["Alternate Allele"],
+                                            row["Significance Category"], row["Genotype"]) for row in rows}
+        say("   invented:", dict(collections.Counter(kind(*found[allele][2:4]) for allele in invented)))
+        show(path, invented, found)
+    for title, alleles in (("other class", other_class), ("other number of copies", other_copies)):
+        if alleles:
+            say(f"   {title}:")
+            show(path, alleles, where)
+
+    as_in_reference = [row for row in rows if row["Alternate Allele"] == "."]
+    wrong = [row for row in as_in_reference if row["ClinVar Allele ID"] not in as_reference or "0" not in re.split(r"[/|]", row["Genotype"])]
+    say(f"  variants of the reference genome itself: {len(as_in_reference)} reported, {len(wrong)} of them wrongly")
+
+    # The comparison has to notice one row that is gone and one that is new.
+    first = next(row for row in rows if row["Alternate Allele"] != ".")
+    changed = [row for row in rows if row is not first] + [{**first, "ClinVar Allele ID": "none"}]
+    again = differences(changed, expected)
+    if (len(again[0]), len(again[1])) != (len(missed) + (first["ClinVar Allele ID"] in expected), len(invented) + 1 - (first["ClinVar Allele ID"] not in expected)):
+        sys.exit("the comparison does not notice a wrong report")
+
+
+def contigs():
+    with open(REFERENCE + ".fai") as file:
+        lengths = dict(line.split("\t")[:2] for line in file)
+    return "".join(f"##contig=<ID={name},length={lengths[name]}>\n" for name in CHROMOSOMES)
+
+
+def genotypes(alts):
+    """GT values that together carry every ALT, two in each."""
+    for first in range(1, alts + 1, 2):
+        yield f"{first}/{first + 1}" if first < alts else f"0/{first}"
+
+
+def write_sample(path, records):
+    with open(path, "w") as file:
+        file.write("##fileformat=VCFv4.2\n" + contigs())
+        file.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+        file.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n")
+        written = 0
+        for chromosome, position, ref, alts in records:
+            for genotype in genotypes(alts.count(",") + 1):
+                file.write(f"{chromosome}\t{position}\t.\t{ref}\t{alts}\t.\tPASS\t.\tGT\t{genotype}\n")
+                written += 1
+    say(f"wrote {written} records to {os.path.basename(path)}")
+
+
+def catalogue_records(clinvar, wanted, chromosomes):
+    """The 1000 Genomes records close to a ClinVar variant of the wanted classes."""
+    close = set()
+    for (chromosome, position, *_), entries in clinvar.items():
+        if chromosome in chromosomes and any(reported_as(clnsig, wanted) for _, clnsig in entries):
+            close.update((chromosome, (position + shift) >> 6) for shift in (-64, 0, 64))
+    bases = re.compile("[ACGT]+").fullmatch
+    with gzip.open(CATALOGUE, "rt") as file:
+        for line in file:
+            if line[0] == "#":
+                continue
+            chromosome, position, _, ref, alts, _ = line.split("\t", 5)
+            if (chromosome, int(position) >> 6) in close and bases(ref) and all(map(bases, alts.split(","))):
+                yield chromosome, position, ref, alts
+
+
+def joined_clinvar_records(clinvar):
+    """ClinVar's reported variants, those at one position in one record."""
+    path = f"{WORK}/reported.vcf"
+    with open(path, "w") as file:
+        file.write("##fileformat=VCFv4.2\n" + contigs() + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+        order = {name: index for index, name in enumerate(CHROMOSOMES)}
+        chosen = (variant for variant, entries in clinvar.items() if any(reported_as(clnsig, DEFAULT) for _, clnsig in entries))
+        for chromosome, position, ref, alt in sorted(chosen, key=lambda variant: (order[variant[0]], *variant[1:])):
+            if re.fullmatch("[ACGT]+", ref) and re.fullmatch("[ACGT]+", alt):
+                file.write(f"{chromosome}\t{position}\t.\t{ref}\t{alt}\t.\t.\t.\n")
+    for line in pipeline(["bcftools", "norm", "-m", "+any", path], ["bcftools", "query", "-f", "%CHROM\t%POS\t%REF\t%ALT\n"]):
+        yield line.rstrip("\n").split("\t")
+
+
+def main():
+    os.makedirs(WORK, exist_ok=True)
+    say(subprocess.run(["bcftools", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0])
+    download(FASTA, REFERENCE + ".gz")
+    with gzip.open(REFERENCE + ".gz") as packed, open(REFERENCE, "wb") as file:
+        shutil.copyfileobj(packed, file, 1 << 22)
+    os.remove(REFERENCE + ".gz")
+    subprocess.run(["samtools", "faidx", REFERENCE], check=True)
+
+    genome_paths = {}
+    for name, url in GENOMES.items():
+        genome_paths[name] = f"{WORK}/{name}.vcf.gz"
+        download(url, genome_paths[name])
+    say("the first run, which downloads the reference data:")
+    run_program(genome_paths["HG001"], [])
+    say("the same run again:")
+    run_program(genome_paths["HG001"], [])
+
+    clinvar, as_reference = read_clinvar()
+    for name, path in genome_paths.items():
+        compare(name, path, ["-v", "-n"], EVERY, clinvar, as_reference)
+    for name, records, flags, wanted in (
+        ("ClinVar's own records, joined", joined_clinvar_records(clinvar), [], DEFAULT),
+        ("1000 Genomes sites", catalogue_records(clinvar, DEFAULT, set(CHROMOSOMES)), [], DEFAULT),
+        ("1000 Genomes sites, every class", catalogue_records(clinvar, EVERY, {"13", "17", "X"}), ["-v", "-n"], EVERY),
+    ):
+        path = f"{WORK}/made.vcf"
+        write_sample(path, records)
+        compare(name, path, flags, wanted, clinvar, as_reference)
+
+
+main()

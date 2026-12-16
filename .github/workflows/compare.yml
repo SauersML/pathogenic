@@ -1,0 +1,27 @@
+name: Compare with bcftools
+
+on:
+  push:
+    branches: [swarm/compare]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [GRCh37, GRCh38]
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update && sudo apt-get install -y bcftools samtools
+      - run: cargo build --release --locked
+      - run: df -h / /mnt
+      - run: python3 -I check/compare.py ${{ matrix.build }} target/release/pathogenic "$RUNNER_TEMP/work"
