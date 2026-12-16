@@ -436,8 +436,8 @@ struct ClinVarMatches {
     release: String,
     /// The records of the requested classes for alleles that the sample carries
     records: HashMap<VariantKey, ClinVarRecord>,
-    /// The records for changes of several letters that the input has in another way, with those
-    /// letters. The sample has all of them, but not always on the same copy.
+    /// The records for changes of several letters, with those letters, if the sample has all of the
+    /// letters. They are not always on the same copy, and the input can have the change in another way.
     split: Vec<(Vec<VariantKey>, ClinVarRecord)>,
     /// ClinVar's reference base at the input's positions
     reference_bases: HashMap<(String, u32), u8>,
@@ -473,14 +473,16 @@ fn match_clinvar(
         total += 1;
         let position = (normalize_chromosome(chr), pos);
         let key = variant_key(&position.0, pos, ref_allele, alt_allele);
-        if seen.contains(&fingerprint(&key)) {
+        let (is_seen, letters) = (seen.contains(&fingerprint(&key)), single_letters(&key));
+        let has_letters = !letters.is_empty() && letters.iter().all(|letter| seen.contains(&fingerprint(letter)));
+        if is_seen || has_letters {
             if let Some(record) = parse_clinvar_line(&line, include_vus, include_benign) {
-                found.records.insert(key, record);
-            }
-        } else {
-            let letters = single_letters(&key);
-            if !letters.is_empty() && letters.iter().all(|letter| seen.contains(&fingerprint(letter))) {
-                found.split.extend(parse_clinvar_line(&line, include_vus, include_benign).map(|record| (letters, record)));
+                if has_letters {
+                    found.split.push((letters, record.clone()));
+                }
+                if is_seen {
+                    found.records.insert(key, record);
+                }
             }
         }
         if seen.contains(&fingerprint(&position)) {
@@ -1296,6 +1298,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         let calls: Option<Vec<&[LetterCall]>> =
             letters.iter().map(|letter| letter_calls.get(letter).map(Vec::as_slice)).collect();
         let Some(calls) = calls else { continue };
+        let key = record.key();
+        if reported.contains(&key) {
+            // The input has this change as one record, and can have it in a longer one as well.
+            let has_all = |change: &&VariantKey| {
+                let others = single_letters(change);
+                **change != key && letters.iter().all(|letter| others.contains(letter))
+            };
+            add_part(record, calls.into_iter().flatten().flat_map(|call| &call.longer).filter(has_all).cloned().collect());
+            continue;
+        }
         let (is_shared, calls) = share_a_copy(&calls);
         match is_shared {
             Some(true) => {

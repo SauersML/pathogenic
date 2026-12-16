@@ -260,6 +260,9 @@ fn a_variant_inside_a_longer_change_is_named_in_a_warning() {
             "3701",
             Some("1:3701 G -> A (Pathogenic) in GG -> CA and GG -> TA."),
         ),
+        // The same for a change of several letters, in one record or two
+        ("letters_too", &["3500 CAG TGG,TGC 1/2"], "3500", Some("1:3500 CA -> TG (Pathogenic) in CAG -> TGC.")),
+        ("two_records", &["3500 CA TG 0|1", "3500 CAG TGC 1|0"], "3500", Some("1:3500 CA -> TG (Pathogenic) in CAG -> TGC.")),
         ("only_alone", &["3700 GG GA,GC 1/2"], "3701", None),
         // ClinVar has the longer change, and the other copy has one letter of it.
         ("whole", &["3500 CA TG,TA 1/2"], "3500", None),
