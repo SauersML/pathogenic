@@ -882,7 +882,6 @@ checksum = "cf45cb96fcf58766008616b1372e523f5402c0fa3e692734ef64ea60fa912bf3"
 dependencies = [
  "noodles-core",
  "noodles-csi",
- "noodles-vcf",
 ]
 
 [[package]]
@@ -918,34 +917,6 @@ dependencies = [
  "indexmap",
  "noodles-bgzf",
  "noodles-core",
-]
-
-[[package]]
-name = "noodles-tabix"
-version = "0.51.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ced1da4717af657f6dbbc6fdaf9f29bfcfd503be45939f6db7431d90a1d535fb"
-dependencies = [
- "byteorder",
- "indexmap",
- "noodles-bgzf",
- "noodles-core",
- "noodles-csi",
-]
-
-[[package]]
-name = "noodles-vcf"
-version = "0.75.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17cc0948e594b27ea8b34520a5d653d047a425b63fc98976ce43c861e8530603"
-dependencies = [
- "indexmap",
- "memchr",
- "noodles-bgzf",
- "noodles-core",
- "noodles-csi",
- "noodles-tabix",
- "percent-encoding",
 ]
 
 [[package]]
