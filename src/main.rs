@@ -656,6 +656,19 @@ fn parse_contig(attributes: &str) -> Option<(String, u32)> {
     Some((normalize_chromosome(value("ID=")?), value("length=")?.parse().ok()?))
 }
 
+/// The chromosome lengths in the header of the VCF at `path`
+fn read_contigs(path: &Path) -> std::io::Result<Vec<(String, u32)>> {
+    let mut contigs = Vec::new();
+    for line in open_text(path)?.lines() {
+        let line = line?;
+        if !line.starts_with('#') {
+            break;
+        }
+        contigs.extend(line.strip_prefix("##contig=<").and_then(parse_contig));
+    }
+    Ok(contigs)
+}
+
 /// Fails if the chromosome lengths in the input's header show another build than `build`
 ///
 /// A shorter length shows nothing: PLINK writes the last position of its data
@@ -1106,7 +1119,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (clinvar_url, onekg_url) = if build == "GRCH37" {
         (
             "https://ftp.ncbi.nih.gov/pub/clinvar/vcf_GRCh37/clinvar.vcf.gz",
-            "https://ftp.ensembl.org/pub/grch37/variation/vcf/homo_sapiens/1000GENOMES-phase_3.vcf.gz",
+            // The file without a release in its path has had GRCh38 positions since release 111.
+            "https://ftp.ensembl.org/pub/grch37/release-110/variation/vcf/homo_sapiens/1000GENOMES-phase_3.vcf.gz",
         )
     } else {
         (
@@ -1122,11 +1136,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     ensure_file(clinvar_url, &clinvar_vcf_path, &mut log_file)?;
     ensure_file(tsv_url, &tsv_path, &mut log_file)?;
+    let has_build = |path: &Path| read_contigs(path).is_ok_and(|contigs| check_contigs(&contigs, &build).is_ok());
+    if onekg_file_path.exists() && !has_build(&onekg_file_path) {
+        say!(log_file, "  -> {} does not have {build} positions, replacing it...", onekg_file_path.display());
+        fs::remove_file(&onekg_file_path)?;
+    }
     if ensure_file(onekg_url, &onekg_file_path, &mut log_file)? && onekg_index_path.exists() {
         // An index only fits the file it was made for.
         fs::remove_file(&onekg_index_path)?;
     }
     ensure_file(&format!("{onekg_url}.csi"), &onekg_index_path, &mut log_file)?;
+    if !has_build(&onekg_file_path) {
+        return Err(format!("{onekg_url} does not have {build} positions, so its frequencies are of other variants.").into());
+    }
 
     let (clinvar_map, clinvar_date) =
         parse_clinvar_vcf_gz(&clinvar_vcf_path, args.include_vus, args.include_benign, &mut log_file)?;
