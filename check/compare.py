@@ -180,7 +180,9 @@ def run_program(path, flags):
     if status:
         sys.exit(f"pathogenic failed on {path}: {text[-3000:]}")
     say(f"  pathogenic {' '.join(flags)}: {time.time() - started:.0f} s, at most {usage.ru_maxrss / 1e6:.2f} GB of memory")
-    say(*[f"    {line}\n" for line in text.splitlines() if "[WARN]" in line], sep="", end="") if "[WARN]" in text else None
+    for line in text.splitlines():
+        if "[WARN]" in line:
+            say("   ", line)
     (report,) = glob.glob(f"{reports}/*.csv")
     with open(report, newline="") as file:
         return list(csv.DictReader(file))
@@ -283,11 +285,11 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
     wrong = [row for row in as_in_reference if row["ClinVar Allele ID"] not in as_reference or "0" not in re.split(r"[/|]", row["Genotype"])]
     say(f"  variants of the reference genome itself: {len(as_in_reference)} reported, {len(wrong)} of them wrongly")
 
-    # The comparison has to notice one row that is gone and one that is new.
-    first = next(row for row in rows if row["Alternate Allele"] != ".")
-    changed = [row for row in rows if row is not first] + [{**first, "ClinVar Allele ID": "none"}]
-    again = differences(changed, expected)
-    if (len(again[0]), len(again[1])) != (len(missed) + (first["ClinVar Allele ID"] in expected), len(invented) + 1 - (first["ClinVar Allele ID"] not in expected)):
+    # The comparison has to notice one variant that is gone and one that is new.
+    gone = next(row for row in rows if row["Alternate Allele"] != ".")["ClinVar Allele ID"]
+    changed = [row for row in rows if row["ClinVar Allele ID"] != gone] + [{**rows[0], "Alternate Allele": "A", "ClinVar Allele ID": "none"}]
+    now_missed, now_invented, *_ = differences(changed, expected)
+    if set(now_missed) != set(missed) | ({gone} & expected.keys()) or set(now_invented) != (set(invented) - {gone}) | {"none"}:
         sys.exit("the comparison does not notice a wrong report")
 
 
@@ -377,4 +379,5 @@ def main():
         compare(name, path, flags, wanted, clinvar, as_reference)
 
 
-main()
+if __name__ == "__main__":
+    main()
