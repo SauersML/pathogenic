@@ -17,7 +17,6 @@ import collections
 import csv
 import glob
 import gzip
-import itertools
 import os
 import re
 import shutil
@@ -172,13 +171,13 @@ def read_clinvar():
 
 
 def read_sample(path):
-    """The alleles that the first sample carries, after bcftools norm: variant -> (GT, record before),
-    and variant -> PS"""
+    """The alleles that the first sample carries, after bcftools norm: variant -> (GT, record before) of
+    its last record, and for changes that keep the length variant -> (GT, PS, record before) of each"""
     names = f"{WORK}/names.txt"
     with open(names, "w") as file:
         file.writelines(f"chr{name} {name}\n" for name in CHROMOSOMES)
         file.write("chrM MT\n")
-    carried, phase_sets = {}, {}
+    carried, same_length = {}, {}
     lines = pipeline(
         ["bcftools", "annotate", "--rename-chrs", names, path],
         ["bcftools", "norm", "-f", REFERENCE, "-c", "w", "-m", "-any", "--old-rec-tag", "OLD"],
@@ -187,9 +186,11 @@ def read_sample(path):
     for line in lines:
         chromosome, position, ref, alt, old, genotype, phase_set = line.rstrip("\n").split("\t")[:7]
         if "1" in re.split(r"[/|]", genotype):
-            carried[chromosome, int(position), ref, alt] = genotype, old
-            phase_sets[chromosome, int(position), ref, alt] = phase_set
-    return carried, phase_sets
+            variant = chromosome, int(position), ref, alt
+            carried[variant] = genotype, old
+            if len(ref) == len(alt):
+                same_length[variant] = (*same_length.get(variant, ()), (genotype, phase_set, old))
+    return carried, same_length
 
 
 def single_letters(variant):
@@ -198,40 +199,24 @@ def single_letters(variant):
     return [(chromosome, position + i, r, a) for i, (r, a) in enumerate(zip(ref, alt)) if r != a]
 
 
-def on_one_copy(calls):
-    """The genotype of a change whose letters have these (GT, PS, record), "" if they are on different
-    copies, None if the calls do not say."""
-    some = [call for call in calls if set(re.split(r"[/|]", call[0])) != {"1"}]
-    if not some:
-        return calls[0][0]
-    genotypes = [genotype for genotype, *_ in some]
-    if len({record for *_, record in some}) > 1:
-        if any("/" in genotype for genotype in genotypes) or len({phase_set for _, phase_set, _ in some}) > 1:
-            return None
-    if any(set(copy) == {"1"} for copy in zip(*(re.split(r"[/|]", genotype) for genotype in genotypes))):
-        return genotypes[0]
-    return None if any("." in genotype for genotype in genotypes) else ""
-
-
-def letters_of(carried, phase_sets):
-    """The single letters of the input's changes: letter -> its calls, each as (GT, PS, the record
-    before bcftools norm), first that of a record of its own"""
+def letters_of(same_length):
+    """The single letters of the input's changes: letter -> its calls, first those of records of its own.
+    A call is (GT, PS, the record before bcftools norm, the longer changes that have the letter there)."""
     letters, together = collections.defaultdict(dict), 0
-    for variant in sorted(carried, key=lambda variant: len(variant[2]) > 1):
-        genotype, old = carried[variant]
-        if len(variant[2]) != len(variant[3]):
-            continue
-        record = record_before(old) if old != "." else variant
-        parts = single_letters(variant)
-        together += len(parts) > 1
-        for letter in parts:
-            shown = genotype
-            if record in letters[letter]:
-                # Two ALTs of one record have this letter, so the copies of both count.
-                before = re.split(r"[/|]", letters[letter][record][0])
-                here = re.split(r"[/|]", genotype)
-                shown = ("|" if "|" in genotype else "/").join("1" if "1" in pair else min(pair) for pair in zip(before, here))
-            letters[letter][record] = shown, phase_sets[variant], record
+    for variant in sorted(same_length, key=lambda variant: len(variant[2]) > 1):
+        parts = tuple(single_letters(variant))
+        for number, (genotype, phase_set, old) in enumerate(same_length[variant]):
+            record = record_before(old) if old != "." else (variant, number)
+            together += len(parts) > 1
+            for letter in parts:
+                shown, longer = genotype, [parts] if len(parts) > 1 else []
+                if record in letters[letter]:
+                    # Two ALTs of one record have this letter, so the copies of both count.
+                    before, _, _, longer_before = letters[letter][record]
+                    pairs = zip(re.split(r"[/|]", before), re.split(r"[/|]", genotype))
+                    shown = ("|" if "|" in genotype else "/").join("1" if "1" in pair else min(pair) for pair in pairs)
+                    longer = longer_before + longer if longer_before and longer else []
+                letters[letter][record] = shown, phase_set, record, longer
     say(f"  changes of several letters in one record of the input: {together}")
     return {letter: list(calls.values()) for letter, calls in letters.items()}
 
@@ -243,23 +228,53 @@ def record_before(old):
     return *record, (int(index) - 1) // 2
 
 
-def best_answer(calls_of_letters):
-    """on_one_copy for the choice of calls that says most: homozygous, carried, undecided, not carried."""
-    choices = itertools.islice(itertools.product(*calls_of_letters), 4096)
-    rank = lambda answer: 1 if answer is None else 0 if answer == "" else 3 if set(re.split(r"[/|]", answer)) == {"1"} else 2
-    return max((on_one_copy(choice) for choice in choices), key=rank)
+def whole_change(letters):
+    """For the calls of each letter of a change: its genotype if one copy has all the letters, "" if none
+    has, None if the calls do not say; and the calls that show it."""
+    fixed = {}
+    for number, calls in enumerate(letters):
+        for call in calls:
+            if set(re.split(r"[/|]", call[0])) == {"1"}:
+                fixed.setdefault(number, call)
+    if len(fixed) == len(letters):
+        return fixed[0][0], list(fixed.values())
+    # Which letters each copy has. The copies of two calls are the same ones in the same order if the
+    # calls are from one record, or phased in one phase set.
+    copies, members, others, is_complete = collections.defaultdict(dict), collections.Counter(), 0, True
+    for number, calls in enumerate(letters):
+        for call in calls if number not in fixed else ():
+            genotype, phase_set, record, _ = call
+            alleles = re.split(r"[/|]", genotype)
+            orders = [record] if "/" in genotype else [record, ("phased", phase_set, len(alleles))]
+            for order in orders:
+                members[order] += 1
+                for copy, allele in enumerate(alleles):
+                    if allele == "1":
+                        copies[order, copy].setdefault(number, call)
+            others += 1
+            is_complete &= "." not in alleles
+    for found in copies.values():
+        if len(found) + len(fixed) == len(letters):
+            return found[min(found)][0], [*found.values(), *fixed.values()]
+    return "" if is_complete and others in members.values() else None, []
 
 
-def neighbours(carried, phase_sets, clinvar, wanted):
+def neighbours(carried, same_length, clinvar, wanted):
     """Neighbouring letters that ClinVar and the input have in different records, which bcftools norm
-    does not put together or take apart: variant -> what on_one_copy says"""
+    does not put together or take apart: variant -> what whole_change says, letter -> GT, and how many
+    of ClinVar's changes the sample has as part of a longer one"""
     def classes(variant):
         return {name for _, clnsig in clinvar.get(variant, ()) if (name := reported_as(clnsig, wanted))}
 
-    letters = letters_of(carried, phase_sets)
-    joined = {variant: best_answer([letters[letter] for letter in single_letters(variant)])
+    letters = letters_of(same_length)
+    answers = {variant: whole_change([letters[letter] for letter in single_letters(variant)])
               for variant in clinvar if len(variant[2]) == len(variant[3]) > 1 and variant not in carried
               and classes(variant) and all(letter in letters for letter in single_letters(variant))}
+    joined = {variant: genotype for variant, (genotype, _) in answers.items()}
+    parts = sum(bool(call[3]) for letter, calls in letters.items() if classes(letter) for call in calls)
+    for variant, (_, calls) in answers.items():
+        own = set(single_letters(variant))
+        parts += any(not set(longer) <= own for call in calls for longer in call[3])
     split = [letter for letter in letters if letter not in carried and classes(letter)]
     for title, found in (
         ("on one copy", [variant for variant, genotype in joined.items() if genotype]),
@@ -271,7 +286,7 @@ def neighbours(carried, phase_sets, clinvar, wanted):
         say(f"  neighbouring letters, {title}: {len(found)}", dict(counts))
         for variant in sorted(found, key=lambda variant: "pathogenic" not in classes(variant))[:4]:
             say("    ", *variant, classes(variant), "GT:PS", *[":".join(letters[letter][0][:2]) for letter in single_letters(variant)])
-    return joined, {letter: calls[0][0] for letter, calls in letters.items()}
+    return joined, {letter: calls[0][0] for letter, calls in letters.items()}, parts
 
 
 def run_program(path, flags):
@@ -290,9 +305,10 @@ def run_program(path, flags):
         if "[WARN]" in line:
             say("   ", line[:400])
     undecided = re.search(r"\[WARN\] The sample may carry (\d+) changes of several letters", text)
+    parts = re.search(r"\[WARN\] The sample has (\d+) of ClinVar's changes as part of a longer change", text)
     (report,) = glob.glob(f"{reports}/*.csv")
     with open(report, newline="") as file:
-        return list(csv.DictReader(file)), int(undecided[1]) if undecided else 0
+        return list(csv.DictReader(file)), *(int(found[1]) if found else 0 for found in (undecided, parts))
 
 
 def kind(ref, alt):
@@ -350,9 +366,9 @@ def show(path, alleles, where):
 
 def compare(name, path, flags, wanted, clinvar, as_reference):
     say(f"=== {BUILD} {name}")
-    carried, phase_sets = read_sample(path)
-    rows, named = run_program(path, flags)
-    joined, letters = neighbours(carried, phase_sets, clinvar, wanted)
+    carried, same_length = read_sample(path)
+    rows, named, named_parts = run_program(path, flags)
+    joined, letters, parts = neighbours(carried, same_length, clinvar, wanted)
     expected, doubled = {}, 0
     for variant in carried.keys() & clinvar.keys():
         entries = [(allele, reported_as(clnsig, wanted)) for allele, clnsig in clinvar[variant]]
@@ -375,7 +391,8 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
     missed, invented, other_class, other_copies, repeated = differences(rows, expected)
     say(f"  RESULT {BUILD} {name}: expected {len(expected)}, reported {len(rows)}, missed {len(missed)}, invented {len(invented)},",
         f"other class {len(other_class)}, other number of copies {len(other_copies)}, reported twice {repeated},",
-        f"undecided neighbours {sum(genotype is None for genotype in joined.values())}, in the warning {named}")
+        f"undecided neighbours {sum(genotype is None for genotype in joined.values())}, in the warning {named},",
+        f"in a longer change {parts}, in the warning {named_parts}")
 
     where = {allele: (*variant, shown_as, genotype, old) for allele, (variant, shown_as, genotype, old) in expected.items()}
     if missed:
@@ -463,8 +480,8 @@ def joined_clinvar_records(clinvar):
 
 
 # How the letters of a change are written: how many of them the first record has, GT:PS of the first
-# record, GT:PS of the others, and whether one copy then has the change: True, False, or None if the
-# calls do not say.
+# record, GT:PS of the others, each of which can have several records, and whether one copy then has the
+# change: True, False, or None if the calls do not say.
 APART = {
     "on one copy": (1, "0|1:.", "0|1:.", True),
     "all but one letter on both copies": (1, "0/1:.", "1/1:.", True),
@@ -477,6 +494,7 @@ APART = {
     "two in one record, the others on both copies": (2, "0/1:.", "1/1:.", True),
     "two in one record, the others on the other copy": (2, "0|1:.", "1|0:.", False),
     "two in one record, the others unphased": (2, "0/1:.", "0/1:.", None),
+    "all on one copy, all but one on the other too": (1, "0|1:.", "1|0:. 0|1:.", True),
 }
 
 
@@ -505,7 +523,7 @@ def write_apart(path, clinvar, wanted, together, first, others):
             start, end = head[0][1] - variant[1], head[-1][1] - variant[1] + 1
             records = [(*head[0][:2], variant[2][start:end], variant[3][start:end]), *letters[len(head):]]
             for number, (chromosome, position, ref, alt) in enumerate(records):
-                if call := others if number else first:
+                for call in ((others if number else first) or "").split():
                     file.write(f"{chromosome}\t{position}\t.\t{ref}\t{alt}\t.\tPASS\t.\tGT:PS\t{call}\n")
     return chosen
 

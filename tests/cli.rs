@@ -213,15 +213,19 @@ fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
         values(&rows, &["Position", "Reference Allele", "Alternate Allele", "Genotype", "Zygosity"]),
         [["1000", "A", "G", "0|1", "Heterozygous"], ["3500", "CA", "TG", "0/1", "Heterozygous"]]
     );
-    assert!(!report(&dir, "_report.md").contains("changes of several letters"));
+    let markdown = report(&dir, "_report.md");
+    assert!(!markdown.contains("changes of several letters"));
+    assert!(markdown.contains("The sample has 2 of ClinVar's changes as part of a longer change."), "{markdown}");
+    assert!(markdown.contains(") in CA -> TG, 1:3500 CA -> TG (Pathogenic) in CAG -> TGC."), "{markdown}");
 
     // Two alleles of one record have the letter, or it has a record of its own too.
-    for (name, records, expected) in [
-        ("both_alleles", "chr1\t999\t.\tCA\tTG,CG\t.\tPASS\t.\tGT\t1/2\t./.\n", ["1/2", "Homozygous"]),
+    for (name, records, expected, is_part) in [
+        ("both_alleles", "chr1\t999\t.\tCA\tTG,CG\t.\tPASS\t.\tGT\t1/2\t./.\n", ["1/2", "Homozygous"], false),
         (
             "own_record",
             "chr1\t999\t.\tCA\tTG\t.\tPASS\t.\tGT\t0/1\t./.\nchr1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\t./.\n",
             ["1/1", "Homozygous"],
+            true,
         ),
     ] {
         let kept: String = sample().split_inclusive('\n').filter(|line| !line.starts_with("chr1\t1000\t")).collect();
@@ -230,6 +234,7 @@ fn an_input_change_of_several_letters_is_compared_letter_by_letter() {
         let mut rows = csv_rows(&dir);
         rows.retain(|row| row["Position"] == "1000");
         assert_eq!(values(&rows, &["Genotype", "Zygosity"]), [expected], "{name}");
+        assert_eq!(report(&dir, "_report.md").contains("as part of a longer change"), is_part, "{name}");
     }
 }
 
