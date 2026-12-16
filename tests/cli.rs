@@ -181,11 +181,13 @@ fn neighbouring_letters_on_one_copy_are_reported_as_clinvars_change() {
         ("apart", "1|0", "0|1", None),
         ("undecided", "0/1", "0/1", None),
         ("one_letter", "0/1", "0/0", None),
+        ("one_letter_left_out", "1/1", "", None),
     ] {
-        let letters = format!(
-            "chr1\t3500\t.\tC\tT\t.\tPASS\t.\tGT\t{first}\t./.\nchr1\t3501\t.\tA\tG\t.\tLowQual\t.\tGT\t{second}\t./.\n"
-        );
-        let (dir, output) = run(&format!("letters_{name}"), &(sample() + &letters), &[]);
+        let mut input = sample() + &format!("chr1\t3500\t.\tC\tT\t.\tPASS\t.\tGT\t{first}\t./.\n");
+        if !second.is_empty() {
+            input += &format!("chr1\t3501\t.\tA\tG\t.\tLowQual\t.\tGT\t{second}\t./.\n");
+        }
+        let (dir, output) = run(&format!("letters_{name}"), &input, &[]);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let mut rows = csv_rows(&dir);
         rows.retain(|row| row["Position"] == "3500");

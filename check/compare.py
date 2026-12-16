@@ -8,6 +8,8 @@ left-aligns it, and the same for ClinVar, and equal lines are the expected repor
 - benchmark genomes of the Genome in a Bottle consortium, with every class of ClinVar record
 - the sites of 1000 Genomes in Ensembl's notation, every ALT carried by the sample
 - ClinVar's own reported records, those at one position joined into records with several ALTs
+- ClinVar's changes of several neighbouring letters, with a record for each letter: on one copy,
+  on different copies, with nothing said about it, and with a letter missing
 """
 
 import collections
@@ -364,6 +366,7 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
     now_missed, now_invented, *_ = differences(changed, expected)
     if set(now_missed) != set(missed) | ({gone} & expected.keys()) or set(now_invented) != (set(invented) - {gone}) | {"none"}:
         sys.exit("the comparison does not notice a wrong report")
+    return joined
 
 
 def contigs():
@@ -421,6 +424,41 @@ def joined_clinvar_records(clinvar):
         yield line.rstrip("\n").split("\t")
 
 
+# How the letters of a change are called, as (GT:PS of the first, GT:PS of the others), and whether
+# one copy then has the change: True, False, or None if the calls do not say.
+APART = {
+    "on one copy": ("0|1:.", "0|1:.", True),
+    "all but one letter on both copies": ("0/1:.", "1/1:.", True),
+    "on different copies": ("0|1:.", "1|0:.", False),
+    "unphased": ("0/1:.", "0/1:.", None),
+    "in different phase sets": ("0|1:1", "0|1:2", None),
+    "one letter missing": (None, "1/1:.", False),
+}
+
+
+def write_apart(path, clinvar, wanted, first, others):
+    """A sample with a record for each letter of ClinVar's changes. Returns those changes."""
+    order = {name: index for index, name in enumerate(CHROMOSOMES)}
+    bases = re.compile("[ACGT]+").fullmatch
+    chosen, end = [], ("", 0)
+    for variant in sorted((v for v in clinvar if len(v[2]) == len(v[3]) > 1), key=lambda v: (order[v[0]], *v[1:])):
+        chromosome, position, ref, alt = variant
+        is_free = chromosome != end[0] or position > end[1] + 1
+        if is_free and bases(ref) and bases(alt) and any(reported_as(clnsig, wanted) for _, clnsig in clinvar[variant]):
+            chosen.append(variant)
+            end = chromosome, position + len(ref) - 1
+    with open(path, "w") as file:
+        file.write("##fileformat=VCFv4.2\n" + contigs())
+        file.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+        file.write('##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set">\n')
+        file.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n")
+        for variant in chosen:
+            for number, (chromosome, position, ref, alt) in enumerate(single_letters(variant)):
+                if call := others if number else first:
+                    file.write(f"{chromosome}\t{position}\t.\t{ref}\t{alt}\t.\tPASS\t.\tGT:PS\t{call}\n")
+    return chosen
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     say(subprocess.run(["bcftools", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0])
@@ -445,6 +483,15 @@ def main():
         path = f"{WORK}/made.vcf"
         write_sample(path, records)
         compare(name, path, flags, wanted, clinvar, as_reference)
+    for name, (first, others, is_carried) in APART.items():
+        path = f"{WORK}/made.vcf"
+        chosen = write_apart(path, clinvar, EVERY, first, others)
+        joined = compare(f"ClinVar's changes of several letters, {name}", path, ["-v", "-n"], EVERY, clinvar, as_reference)
+        found = collections.Counter(None if joined.get(variant, "") is None else bool(joined.get(variant)) for variant in chosen)
+        pathogenic = sum(any(reported_as(clnsig, DEFAULT) == "pathogenic" for _, clnsig in clinvar[variant]) for variant in chosen)
+        say(f"  {len(chosen)} changes taken apart, {pathogenic} of them pathogenic; one copy has them:", dict(found))
+        if not chosen or set(found) != {is_carried}:
+            sys.exit("the expected report is not what this sample was made to have")
 
 
 if __name__ == "__main__":
