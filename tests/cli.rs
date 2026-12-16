@@ -135,7 +135,8 @@ fn reports_the_carried_pathogenic_variants() {
         "> **Review Status:** criteria provided, multiple submitters, no conflicts (2 of 4 stars)",
         "> **Mode of Inheritance:** Autosomal recessive inheritance; Autosomal dominant inheritance",
         "> **Preferred Values:** NM_000001.1(GENE1):c.1A>G (p.Met1Val)",
-        "> **Research Citations:** 101, 102, 103",
+        "> **Research Citations:** 101; 102; 103",
+        "> **Date Last Evaluated (in the annotation snapshot):** 2021-05-01",
         "A variant that is not listed here has not been ruled out.",
     ] {
         assert!(markdown.contains(expected), "missing {expected:?} in\n{markdown}");

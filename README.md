@@ -198,7 +198,7 @@ Where `analysis_type` indicates which variant types were included in the report.
    - Integrates 1000 Genomes allele frequency data
    - Adds detailed annotations from ClinVar summary data
 
-   Each allele is compared in its shortest form, as ClinVar writes it, so `CTT -> CTTT` next to another allele in one record matches `C -> CT`. Insertions and deletions in repeats must be left-aligned in the input, which most variant callers do (`bcftools norm` does it for any file).
+   Variants are compared by the bases that they remove and add, not by how a file writes them, so `CTT -> CTTT` next to another allele in one record matches `C -> CT`. Insertions and deletions in repeats must be left-aligned in the input, which most variant callers do (`bcftools norm` does it for any file).
 
 3. **Output Generation**:
    - Sorts variants by chromosome and position
@@ -228,16 +228,6 @@ A variant that is missing from the report has not been ruled out. The tool does 
 ## Logging
 
 The tool maintains a log file (`pathogenic.log`) that captures all processing steps and can be useful for troubleshooting.
-
-## Documentation
-
-For more detailed information, see the documentation in the `docs/` directory:
-
-- [Implementation Details](docs/implementation_details.md)
-- [Noodles Integration](docs/noodles_integration.md)
-- [Parallel Processing](docs/parallel_processing.md)
-- [Reporting Features](docs/reporting_features.md)
-- [1000 Genome Frequency Extraction](docs/1000genome_frequency_extraction.md)
 
 ## Usage
 Do not use this for clinical purposes.
