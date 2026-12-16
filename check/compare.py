@@ -168,22 +168,24 @@ def read_clinvar():
 
 
 def read_sample(path):
-    """The alleles that the first sample carries, after bcftools norm: variant -> (GT, record before)"""
+    """The alleles that the first sample carries, after bcftools norm: variant -> (GT, record before),
+    and variant -> PS"""
     names = f"{WORK}/names.txt"
     with open(names, "w") as file:
         file.writelines(f"chr{name} {name}\n" for name in CHROMOSOMES)
         file.write("chrM MT\n")
-    carried = {}
+    carried, phase_sets = {}, {}
     lines = pipeline(
         ["bcftools", "annotate", "--rename-chrs", names, path],
         ["bcftools", "norm", "-f", REFERENCE, "-c", "w", "-m", "-any", "--old-rec-tag", "OLD"],
-        ["bcftools", "query", "-u", "-f", "%CHROM\t%POS\t%REF\t%ALT\t%INFO/OLD[\t%GT]\n"],
+        ["bcftools", "query", "-u", "-f", "%CHROM\t%POS\t%REF\t%ALT\t%INFO/OLD[\t%GT\t%PS]\n"],
     )
     for line in lines:
-        chromosome, position, ref, alt, old, genotype = line.rstrip("\n").split("\t")[:6]
+        chromosome, position, ref, alt, old, genotype, phase_set = line.rstrip("\n").split("\t")[:7]
         if "1" in re.split(r"[/|]", genotype):
             carried[chromosome, int(position), ref, alt] = genotype, old
-    return carried
+            phase_sets[chromosome, int(position), ref, alt] = phase_set
+    return carried, phase_sets
 
 
 def single_letters(variant):
@@ -192,24 +194,44 @@ def single_letters(variant):
     return [(chromosome, position + i, r, a) for i, (r, a) in enumerate(zip(ref, alt)) if r != a]
 
 
-def show_neighbours(carried, clinvar, wanted):
-    """Neighbouring letters that ClinVar has as one change and the input as several, or the reverse.
-    Neither the program nor bcftools norm finds these."""
+def on_one_copy(calls):
+    """The genotype of a change whose letters have these (GT, PS), "" if they are on different copies,
+    None if the calls do not say."""
+    some = [(genotype, phase_set) for genotype, phase_set in calls if set(re.split(r"[/|]", genotype)) != {"1"}]
+    if len(some) < 2:
+        return (some or calls)[0][0]
+    if any("/" in genotype for genotype, _ in some) or len({phase_set for _, phase_set in some}) > 1:
+        return None
+    if any(set(copy) == {"1"} for copy in zip(*(genotype.split("|") for genotype, _ in some))):
+        return some[0][0]
+    return None if any("." in genotype for genotype, _ in some) else ""
+
+
+def neighbours(carried, phase_sets, clinvar, wanted):
+    """Neighbouring letters that ClinVar has as one change and the input as several, which
+    bcftools norm does not put together: variant -> what on_one_copy says"""
     def classes(variant):
         return {name for _, clnsig in clinvar.get(variant, ()) if (name := reported_as(clnsig, wanted))}
 
-    letters = {variant: genotype for variant, (genotype, _) in carried.items() if len(variant[2]) == len(variant[3]) == 1}
+    letters = {}
     for variant, (genotype, _) in carried.items():
-        if len(variant[2]) == len(variant[3]) > 1:
-            letters.update((letter, genotype) for letter in single_letters(variant))
-    joined = [variant for variant in clinvar if len(variant[2]) == len(variant[3]) > 1 and variant not in carried
-              and classes(variant) and all(letter in letters for letter in single_letters(variant))]
+        if len(variant[2]) == len(variant[3]):
+            letters.update((letter, (genotype, phase_sets[variant])) for letter in single_letters(variant))
+    joined = {variant: on_one_copy([letters[letter] for letter in single_letters(variant)])
+              for variant in clinvar if len(variant[2]) == len(variant[3]) > 1 and variant not in carried
+              and classes(variant) and all(letter in letters for letter in single_letters(variant))}
     split = [letter for letter in letters if letter not in carried and classes(letter)]
-    for title, found in (("ClinVar has as one change, the input as several", joined), ("the reverse", split)):
+    for title, found in (
+        ("on one copy", [variant for variant, genotype in joined.items() if genotype]),
+        ("on different copies", [variant for variant, genotype in joined.items() if genotype == ""]),
+        ("undecided", [variant for variant, genotype in joined.items() if genotype is None]),
+        ("one change in the input, several in ClinVar", split),
+    ):
         counts = collections.Counter(name for variant in found for name in classes(variant))
         say(f"  neighbouring letters, {title}: {len(found)}", dict(counts))
-        for variant in sorted(found, key=lambda variant: "pathogenic" not in classes(variant))[:8]:
-            say("    ", *variant, classes(variant), "GT", *[letters.get(letter) for letter in single_letters(variant)])
+        for variant in sorted(found, key=lambda variant: "pathogenic" not in classes(variant))[:4]:
+            say("    ", *variant, classes(variant), "GT:PS", *[":".join(letters[letter]) for letter in single_letters(variant)])
+    return joined
 
 
 def run_program(path, flags):
@@ -226,10 +248,11 @@ def run_program(path, flags):
     say(f"  pathogenic {' '.join(flags)}: {time.time() - started:.0f} s, at most {usage.ru_maxrss / 1e6:.2f} GB of memory")
     for line in text.splitlines():
         if "[WARN]" in line:
-            say("   ", line)
+            say("   ", line[:400])
+    undecided = re.search(r"\[WARN\] The sample may carry (\d+) changes of several letters", text)
     (report,) = glob.glob(f"{reports}/*.csv")
     with open(report, newline="") as file:
-        return list(csv.DictReader(file))
+        return list(csv.DictReader(file)), int(undecided[1]) if undecided else 0
 
 
 def kind(ref, alt):
@@ -287,8 +310,8 @@ def show(path, alleles, where):
 
 def compare(name, path, flags, wanted, clinvar, as_reference):
     say(f"=== {BUILD} {name}")
-    carried = read_sample(path)
-    rows = run_program(path, flags)
+    carried, phase_sets = read_sample(path)
+    rows, named = run_program(path, flags)
     expected, doubled = {}, 0
     for variant in carried.keys() & clinvar.keys():
         entries = [(allele, reported_as(clnsig, wanted)) for allele, clnsig in clinvar[variant]]
@@ -296,6 +319,12 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
         doubled += len(entries) > 1
         for allele, shown_as in entries:
             expected[allele] = variant, shown_as, *carried[variant]
+    joined = neighbours(carried, phase_sets, clinvar, wanted)
+    for variant, genotype in joined.items():
+        if genotype:
+            for allele, clnsig in clinvar[variant]:
+                if shown_as := reported_as(clnsig, wanted):
+                    expected[allele] = variant, shown_as, genotype, "."
     if not expected or not rows:
         sys.exit("nothing was compared")
 
@@ -305,7 +334,8 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
         f"from records with several ALTs: {several}; variants that ClinVar has twice: {doubled}")
     missed, invented, other_class, other_copies, repeated = differences(rows, expected)
     say(f"  RESULT {BUILD} {name}: expected {len(expected)}, reported {len(rows)}, missed {len(missed)}, invented {len(invented)},",
-        f"other class {len(other_class)}, other number of copies {len(other_copies)}, reported twice {repeated}")
+        f"other class {len(other_class)}, other number of copies {len(other_copies)}, reported twice {repeated},",
+        f"undecided neighbours {sum(genotype is None for genotype in joined.values())}, in the warning {named}")
 
     where = {allele: (*variant, shown_as, genotype, old) for allele, (variant, shown_as, genotype, old) in expected.items()}
     if missed:
@@ -324,7 +354,6 @@ def compare(name, path, flags, wanted, clinvar, as_reference):
             say(f"   {title}:")
             show(path, alleles, where)
 
-    show_neighbours(carried, clinvar, wanted)
     as_in_reference = [row for row in rows if row["Alternate Allele"] == "."]
     wrong = [row for row in as_in_reference if row["ClinVar Allele ID"] not in as_reference or "0" not in re.split(r"[/|]", row["Genotype"])]
     say(f"  variants of the reference genome itself: {len(as_in_reference)} reported, {len(wrong)} of them wrongly")

@@ -171,6 +171,33 @@ fn an_insertion_that_is_not_left_aligned_gives_a_warning() {
     assert!(!report(&dir, "_report.md").contains("not left-aligned"));
 }
 
+/// ClinVar has `CA -> TG` at 3500 as one variant, and the input has a record for each letter.
+#[test]
+fn neighbouring_letters_on_one_copy_are_reported_as_clinvars_change() {
+    for (name, first, second, expected) in [
+        ("both", "1/1", "1/1", Some(["1/1", "Homozygous", "LowQual"])),
+        ("one_on_both", "1/1", "0/1", Some(["0/1", "Heterozygous", "LowQual"])),
+        ("in_phase", "1|0", "1|0", Some(["1|0", "Heterozygous", "LowQual"])),
+        ("apart", "1|0", "0|1", None),
+        ("undecided", "0/1", "0/1", None),
+        ("one_letter", "0/1", "0/0", None),
+    ] {
+        let letters = format!(
+            "chr1\t3500\t.\tC\tT\t.\tPASS\t.\tGT\t{first}\t./.\nchr1\t3501\t.\tA\tG\t.\tLowQual\t.\tGT\t{second}\t./.\n"
+        );
+        let (dir, output) = run(&format!("letters_{name}"), &(sample() + &letters), &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut rows = csv_rows(&dir);
+        rows.retain(|row| row["Position"] == "3500");
+        assert_eq!(values(&rows, &["Genotype", "Zygosity", "Failed Filters"]), Vec::from_iter(expected), "{name}");
+        assert!(rows.iter().all(|row| row["Reference Allele"] == "CA" && row["Alternate Allele"] == "TG"));
+
+        let markdown = report(&dir, "_report.md");
+        assert_eq!(markdown.contains("The sample may carry 1 changes of several letters"), name == "undecided", "{name}");
+        assert_eq!(markdown.contains("1:3500 CA -> TG (Pathogenic)"), name == "undecided", "{name}");
+    }
+}
+
 #[test]
 fn flags_add_the_other_classes() {
     let (dir, output) = run("all_classes", &sample(), &["--vus", "--benign", "--markdown-report=false"]);
